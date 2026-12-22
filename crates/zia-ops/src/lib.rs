@@ -4,14 +4,18 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use zia_core::{cancel_timer, schedule_timer, ConsoleState, Ctx, Runtime, TimerId, Value};
+use zia_core::{
+    cancel_timer, create_deferred, schedule_timer, spawn_read_file, spawn_read_text_file,
+    spawn_stat, spawn_write_file, ConsoleState, Ctx, Runtime, TimerId, Value,
+};
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
 const MAX_TIMER_DELAY_MS: f64 = u32::MAX as f64;
 
-/// Installs Phase 1–2 core globals (`console.*`, `queueMicrotask`, and timers).
+/// Installs Phase 1–2 core globals (`console.*`, `queueMicrotask`, timers, and `Zia.*` fs ops).
 pub fn install_core(rt: &mut Runtime) {
     rt.define_namespace(
         "console",
@@ -26,6 +30,15 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("setInterval", 2, set_interval);
     rt.define_global("clearTimeout", 1, clear_timer);
     rt.define_global("clearInterval", 1, clear_timer);
+    rt.define_namespace(
+        "Zia",
+        &[
+            ("readFile", 1, zia_read_file),
+            ("readTextFile", 1, zia_read_text_file),
+            ("writeFile", 2, zia_write_file),
+            ("stat", 1, zia_stat),
+        ],
+    );
 }
 
 /// Phase 1 coercion: convert all JS arguments to plain Rust text before borrowing host state.
@@ -129,4 +142,58 @@ fn clear_timer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
         cancel_timer(ctx, id);
     }
     Ok(Value::Undefined)
+}
+
+/// Phase 1 (JS world): coerce a path argument into an owned `PathBuf` before any OS work.
+fn coerce_path(ctx: &mut Ctx, arg: Option<&Value>, op_name: &str) -> Result<PathBuf, Value> {
+    let Some(raw) = arg else {
+        return Err(ctx.make_error("TypeError", format!("{op_name} requires a path argument")));
+    };
+    let path = ctx.coerce_string(raw)?;
+    Ok(PathBuf::from(path.as_ref()))
+}
+
+/// Phase 1 (JS world): copy `TypedArray` bytes or coerce text into an owned `Vec<u8>`
+/// so subsequent JS mutations cannot affect the in-flight kernel write buffer.
+fn coerce_bytes(ctx: &mut Ctx, arg: Option<&Value>, op_name: &str) -> Result<Vec<u8>, Value> {
+    let Some(raw) = arg else {
+        return Err(ctx.make_error("TypeError", format!("{op_name} requires a data argument")));
+    };
+    if let Some(bytes) = ctx.uint8array_bytes(raw) {
+        return Ok(bytes.into_owned());
+    }
+    if let Some(bytes) = ctx.typed_array_bytes(raw) {
+        return Ok(bytes);
+    }
+    let text = ctx.coerce_string(raw)?;
+    Ok(text.as_bytes().to_vec())
+}
+
+fn zia_read_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let path = coerce_path(ctx, args.first(), "Zia.readFile")?;
+    let (id, promise) = create_deferred(ctx)?;
+    spawn_read_file(ctx, id, path);
+    Ok(promise)
+}
+
+fn zia_read_text_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let path = coerce_path(ctx, args.first(), "Zia.readTextFile")?;
+    let (id, promise) = create_deferred(ctx)?;
+    spawn_read_text_file(ctx, id, path);
+    Ok(promise)
+}
+
+fn zia_write_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let path = coerce_path(ctx, args.first(), "Zia.writeFile")?;
+    let data = coerce_bytes(ctx, args.get(1), "Zia.writeFile")?;
+    let (id, promise) = create_deferred(ctx)?;
+    spawn_write_file(ctx, id, path, data);
+    Ok(promise)
+}
+
+fn zia_stat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let path = coerce_path(ctx, args.first(), "Zia.stat")?;
+    let (id, promise) = create_deferred(ctx)?;
+    spawn_stat(ctx, id, path);
+    Ok(promise)
 }
