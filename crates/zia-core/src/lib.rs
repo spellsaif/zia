@@ -14,7 +14,8 @@ pub mod event_loop;
 pub mod promise;
 
 pub use event_loop::{
-    cancel_timer, create_deferred, schedule_timer, settle_promise_after, TimerId,
+    cancel_timer, create_deferred, schedule_timer, settle_promise_after, spawn_read_file,
+    spawn_read_text_file, spawn_stat, spawn_write_file, TimerId,
 };
 use event_loop::{
     host_value_to_js, spawn_command, AsyncCommand, CompletionEvent, CompletionQueue, EventLoopState,

@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
@@ -31,6 +32,23 @@ pub enum AsyncCommand {
         id: PromiseId,
         duration: Duration,
         outcome: Result<HostValue, String>,
+    },
+    ReadFile {
+        id: PromiseId,
+        path: PathBuf,
+    },
+    ReadTextFile {
+        id: PromiseId,
+        path: PathBuf,
+    },
+    WriteFile {
+        id: PromiseId,
+        path: PathBuf,
+        data: Vec<u8>,
+    },
+    Stat {
+        id: PromiseId,
+        path: PathBuf,
     },
 }
 
@@ -182,6 +200,60 @@ pub fn spawn_command(
                 })
                 .detach();
         }
+        AsyncCommand::ReadFile { id, path } => {
+            io_rt
+                .spawn(async move {
+                    let outcome = compio::fs::read(&path)
+                        .await
+                        .map(HostValue::Bytes)
+                        .map_err(|err| format!("failed to read '{}': {err}", path.display()));
+                    queue.push(CompletionEvent::SettlePromise { id, outcome });
+                })
+                .detach();
+        }
+        AsyncCommand::ReadTextFile { id, path } => {
+            io_rt
+                .spawn(async move {
+                    let outcome = match compio::fs::read(&path).await {
+                        Ok(bytes) => String::from_utf8(bytes).map(HostValue::Str).map_err(|err| {
+                            format!("failed to decode UTF-8 in '{}': {err}", path.display())
+                        }),
+                        Err(err) => Err(format!("failed to read '{}': {err}", path.display())),
+                    };
+                    queue.push(CompletionEvent::SettlePromise { id, outcome });
+                })
+                .detach();
+        }
+        AsyncCommand::WriteFile { id, path, data } => {
+            io_rt
+                .spawn(async move {
+                    let outcome = compio::fs::write(&path, data)
+                        .await
+                        .0
+                        .map(|()| HostValue::Undefined)
+                        .map_err(|err| format!("failed to write '{}': {err}", path.display()));
+                    queue.push(CompletionEvent::SettlePromise { id, outcome });
+                })
+                .detach();
+        }
+        AsyncCommand::Stat { id, path } => {
+            io_rt
+                .spawn(async move {
+                    let outcome = compio::fs::metadata(&path)
+                        .await
+                        .map(|meta| {
+                            HostValue::Object(vec![
+                                ("size".to_string(), HostValue::Num(meta.len() as f64)),
+                                ("isFile".to_string(), HostValue::Bool(meta.is_file())),
+                                ("isDir".to_string(), HostValue::Bool(meta.is_dir())),
+                                ("isSymlink".to_string(), HostValue::Bool(meta.is_symlink())),
+                            ])
+                        })
+                        .map_err(|err| format!("failed to stat '{}': {err}", path.display()));
+                    queue.push(CompletionEvent::SettlePromise { id, outcome });
+                })
+                .detach();
+        }
     }
 }
 
@@ -249,6 +321,42 @@ pub fn settle_promise_after(
     });
 }
 
+/// Queues an async binary file read on `compio::fs`.
+pub fn spawn_read_file(ctx: &mut Ctx, id: PromiseId, path: PathBuf) {
+    let state = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .expect("EventLoopState must be installed in Runtime");
+    state.queue_command(AsyncCommand::ReadFile { id, path });
+}
+
+/// Queues an async UTF-8 text file read on `compio::fs`.
+pub fn spawn_read_text_file(ctx: &mut Ctx, id: PromiseId, path: PathBuf) {
+    let state = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .expect("EventLoopState must be installed in Runtime");
+    state.queue_command(AsyncCommand::ReadTextFile { id, path });
+}
+
+/// Queues an async file write on `compio::fs`, transferring ownership of `data`.
+pub fn spawn_write_file(ctx: &mut Ctx, id: PromiseId, path: PathBuf, data: Vec<u8>) {
+    let state = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .expect("EventLoopState must be installed in Runtime");
+    state.queue_command(AsyncCommand::WriteFile { id, path, data });
+}
+
+/// Queues an async file metadata query on `compio::fs`.
+pub fn spawn_stat(ctx: &mut Ctx, id: PromiseId, path: PathBuf) {
+    let state = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .expect("EventLoopState must be installed in Runtime");
+    state.queue_command(AsyncCommand::Stat { id, path });
+}
+
 /// Converts a `Send`-safe [`HostValue`] into a JS [`Value`] on the isolate thread.
 pub fn host_value_to_js(ctx: &mut Ctx, value: HostValue) -> Result<Value, Value> {
     match value {
@@ -258,5 +366,13 @@ pub fn host_value_to_js(ctx: &mut Ctx, value: HostValue) -> Result<Value, Value>
         HostValue::Num(n) => Ok(Value::Num(n)),
         HostValue::Str(s) => Ok(Value::Str(s.into())),
         HostValue::Bytes(bytes) => ctx.make_uint8array(&bytes),
+        HostValue::Object(fields) => {
+            let obj = Value::Obj(ctx.new_object());
+            for (key, field_val) in fields {
+                let js_val = host_value_to_js(ctx, field_val)?;
+                ctx.member_set(&obj, &key, js_val)?;
+            }
+            Ok(obj)
+        }
     }
 }

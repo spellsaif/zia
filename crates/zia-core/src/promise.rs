@@ -16,6 +16,7 @@ pub enum HostValue {
     Num(f64),
     Str(String),
     Bytes(Vec<u8>),
+    Object(Vec<(String, HostValue)>),
 }
 
 /// Thread-local map from [`PromiseId`] to `(resolve, reject)` JS functions.
