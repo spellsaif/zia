@@ -6,9 +6,10 @@
 
 use std::env;
 use std::fs;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use zia_core::Runtime;
+use zia_core::{Permissions, Runtime, RuntimeConfig, Tier, ZiaConfig};
 use zia_ops::install_core;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -17,16 +18,92 @@ const USAGE: &str = "\
 Zia - Pure-Rust JavaScript & TypeScript runtime
 
 Usage:
-  zia run <file>       Execute a JavaScript file
-  zia eval <code>      Evaluate inline JavaScript
-  zia --version, -V    Print version information
-  zia --help, -h       Print this help message";
+  zia run [flags] <file>   Execute a JavaScript file
+  zia eval [flags] <code>  Evaluate inline JavaScript
+  zia --version, -V        Print version information
+  zia --help, -h           Print this help message
+
+Flags:
+  --sandbox                Enable opt-in default-deny capability sandbox
+  --allow-read[=<paths>]   Grant read access (comma-separated paths, or all if omitted)
+  --allow-write[=<paths>]  Grant write access (comma-separated paths, or all if omitted)
+  --allow-net[=<hosts>]    Grant network access (comma-separated hosts, or all if omitted)
+  --allow-env[=<vars>]     Grant env access (comma-separated names, or all if omitted)
+  --jit                    Enable lumen's native JIT tier
+  --config=<path>          Load config from an explicit zia.json / zia.jsonc path";
+
+#[derive(Default)]
+struct CliFlags {
+    sandbox: bool,
+    jit: bool,
+    config_path: Option<PathBuf>,
+    allow_read_all: bool,
+    allow_read: Vec<String>,
+    allow_write_all: bool,
+    allow_write: Vec<String>,
+    allow_net_all: bool,
+    allow_net: Vec<String>,
+    allow_env_all: bool,
+    allow_env: Vec<String>,
+}
 
 enum Command {
-    Run(String),
-    Eval(String),
+    Run { flags: CliFlags, file: String },
+    Eval { flags: CliFlags, code: String },
     Version,
     Help,
+}
+
+fn split_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn parse_flags_and_target(
+    args: impl Iterator<Item = String>,
+    missing_target_msg: &str,
+) -> Result<(CliFlags, String), String> {
+    let mut flags = CliFlags::default();
+    let mut target: Option<String> = None;
+
+    for arg in args {
+        if target.is_some() {
+            return Err(format!("unexpected extra argument: {arg}"));
+        }
+        if arg == "--sandbox" {
+            flags.sandbox = true;
+        } else if arg == "--jit" {
+            flags.jit = true;
+        } else if arg == "--allow-read" {
+            flags.allow_read_all = true;
+        } else if let Some(list) = arg.strip_prefix("--allow-read=") {
+            flags.allow_read.extend(split_list(list));
+        } else if arg == "--allow-write" {
+            flags.allow_write_all = true;
+        } else if let Some(list) = arg.strip_prefix("--allow-write=") {
+            flags.allow_write.extend(split_list(list));
+        } else if arg == "--allow-net" {
+            flags.allow_net_all = true;
+        } else if let Some(list) = arg.strip_prefix("--allow-net=") {
+            flags.allow_net.extend(split_list(list));
+        } else if arg == "--allow-env" {
+            flags.allow_env_all = true;
+        } else if let Some(list) = arg.strip_prefix("--allow-env=") {
+            flags.allow_env.extend(split_list(list));
+        } else if let Some(path) = arg.strip_prefix("--config=") {
+            flags.config_path = Some(PathBuf::from(path));
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag: {arg}"));
+        } else {
+            target = Some(arg);
+        }
+    }
+
+    let target = target.ok_or_else(|| missing_target_msg.to_string())?;
+    Ok((flags, target))
 }
 
 fn parse_args(args: Vec<String>) -> Result<Command, String> {
@@ -38,20 +115,101 @@ fn parse_args(args: Vec<String>) -> Result<Command, String> {
     match cmd.as_str() {
         "--version" | "-V" => Ok(Command::Version),
         "--help" | "-h" => Ok(Command::Help),
-        "run" => match iter.next() {
-            Some(path) => Ok(Command::Run(path)),
-            None => Err("missing file path for `zia run`".to_string()),
-        },
-        "eval" => match iter.next() {
-            Some(code) => Ok(Command::Eval(code)),
-            None => Err("missing code argument for `zia eval`".to_string()),
-        },
+        "run" => {
+            let (flags, file) = parse_flags_and_target(iter, "missing file path for `zia run`")?;
+            Ok(Command::Run { flags, file })
+        }
+        "eval" => {
+            let (flags, code) =
+                parse_flags_and_target(iter, "missing code argument for `zia eval`")?;
+            Ok(Command::Eval { flags, code })
+        }
         other => Err(format!("unknown command: {other}")),
     }
 }
 
-fn execute_source(source: &str) -> ExitCode {
-    let mut rt = Runtime::new();
+fn build_runtime_config(flags: &CliFlags) -> Result<RuntimeConfig, String> {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let loaded = match &flags.config_path {
+        Some(path) => {
+            let cfg = ZiaConfig::load_file(path).map_err(|e| e.to_string())?;
+            let base = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| cwd.clone());
+            Some((base, cfg))
+        }
+        None => ZiaConfig::discover_in_dir(&cwd)
+            .map_err(|e| e.to_string())?
+            .map(|(path, cfg)| {
+                let base = path
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| cwd.clone());
+                (base, cfg)
+            }),
+    };
+
+    let mut tier = loaded
+        .as_ref()
+        .map(|(_, cfg)| cfg.jit.to_tier())
+        .unwrap_or(Tier::Bytecode);
+    if flags.jit {
+        tier = Tier::Jit;
+    }
+
+    let permissions = if flags.sandbox {
+        let mut perms = Permissions::sandboxed();
+        if let Some((base_dir, cfg)) = &loaded {
+            cfg.apply_permissions(&mut perms, base_dir);
+        }
+        if flags.allow_read_all {
+            perms.allow_all_read();
+        } else {
+            for p in &flags.allow_read {
+                perms.allow_read(p, &cwd);
+            }
+        }
+        if flags.allow_write_all {
+            perms.allow_all_write();
+        } else {
+            for p in &flags.allow_write {
+                perms.allow_write(p, &cwd);
+            }
+        }
+        if flags.allow_net_all {
+            perms.allow_all_net();
+        } else {
+            for h in &flags.allow_net {
+                perms.allow_net(h);
+            }
+        }
+        if flags.allow_env_all {
+            perms.allow_all_env();
+        } else {
+            for v in &flags.allow_env {
+                perms.allow_env(v);
+            }
+        }
+        perms
+    } else {
+        Permissions::unrestricted()
+    };
+
+    Ok(RuntimeConfig { tier, permissions })
+}
+
+fn execute_source(source: &str, flags: &CliFlags) -> ExitCode {
+    let config = match build_runtime_config(flags) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut rt = Runtime::with_config(config);
     install_core(&mut rt);
     match rt.eval_script(source) {
         Ok(_) => ExitCode::SUCCESS,
@@ -81,13 +239,13 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Command::Run(path) => match fs::read_to_string(&path) {
-            Ok(source) => execute_source(&source),
+        Command::Run { flags, file } => match fs::read_to_string(&file) {
+            Ok(source) => execute_source(&source, &flags),
             Err(err) => {
-                eprintln!("error: failed to read '{path}': {err}");
+                eprintln!("error: failed to read '{file}': {err}");
                 ExitCode::from(1)
             }
         },
-        Command::Eval(code) => execute_source(&code),
+        Command::Eval { flags, code } => execute_source(&code, &flags),
     }
 }

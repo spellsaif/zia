@@ -10,9 +10,12 @@ pub use lumen::bytecode::Tier;
 pub use lumen::embed::{Ctx, NativeFn, OpState, Value};
 pub use lumen::{Completion, Engine, ParseError};
 
+pub mod config;
 pub mod event_loop;
+pub mod permissions;
 pub mod promise;
 
+pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig};
 pub use event_loop::{
     cancel_timer, create_deferred, schedule_timer, settle_promise_after, spawn_read_file,
     spawn_read_text_file, spawn_stat, spawn_write_file, TimerId,
@@ -20,6 +23,7 @@ pub use event_loop::{
 use event_loop::{
     host_value_to_js, spawn_command, AsyncCommand, CompletionEvent, CompletionQueue, EventLoopState,
 };
+pub use permissions::{AllowRule, PermissionDenied, Permissions};
 pub use promise::{HostValue, PromiseId, PromiseTable};
 
 /// Internal JS helper that creates a `(promise, resolve, reject)` triple without
@@ -36,17 +40,20 @@ const DEFERRED_FACTORY_JS: &str = r#"
 "#;
 
 /// Configuration for a single-thread [`Runtime`] instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeConfig {
     /// Execution tier used by `lumen`. Defaults to [`Tier::Bytecode`] for low RAM
     /// and a smaller attack surface.
     pub tier: Tier,
+    /// Effective capability policy. Defaults to [`Permissions::unrestricted`].
+    pub permissions: Permissions,
 }
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             tier: Tier::Bytecode,
+            permissions: Permissions::unrestricted(),
         }
     }
 }
@@ -160,6 +167,7 @@ impl Runtime {
             state.put(ConsoleState::new(Box::new(StdioSink)));
             state.put(EventLoopState::default());
             state.put(PromiseTable::new(deferred_factory));
+            state.put(config.permissions);
         }
 
         Self {
@@ -173,6 +181,11 @@ impl Runtime {
     /// Returns the execution tier configured for this runtime.
     pub fn tier(&self) -> Tier {
         self.tier
+    }
+
+    /// Replaces the effective capability permissions policy on this runtime.
+    pub fn set_permissions(&mut self, permissions: Permissions) {
+        self.engine.ctx().op_state().put(permissions);
     }
 
     /// Whether the underlying `compio` I/O runtime has been lazily initialized.

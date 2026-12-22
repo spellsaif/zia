@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use zia_core::{
     cancel_timer, create_deferred, schedule_timer, spawn_read_file, spawn_read_text_file,
-    spawn_stat, spawn_write_file, ConsoleState, Ctx, Runtime, TimerId, Value,
+    spawn_stat, spawn_write_file, ConsoleState, Ctx, Permissions, Runtime, TimerId, Value,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
@@ -169,8 +169,27 @@ fn coerce_bytes(ctx: &mut Ctx, arg: Option<&Value>, op_name: &str) -> Result<Vec
     Ok(text.as_bytes().to_vec())
 }
 
+fn check_read_perm(ctx: &mut Ctx, path: &std::path::Path) -> Result<(), Value> {
+    let result = ctx
+        .op_state()
+        .get::<Permissions>()
+        .map(|perms| perms.check_read(path))
+        .unwrap_or(Ok(()));
+    result.map_err(|denied| ctx.make_error("Error", denied.to_string()))
+}
+
+fn check_write_perm(ctx: &mut Ctx, path: &std::path::Path) -> Result<(), Value> {
+    let result = ctx
+        .op_state()
+        .get::<Permissions>()
+        .map(|perms| perms.check_write(path))
+        .unwrap_or(Ok(()));
+    result.map_err(|denied| ctx.make_error("Error", denied.to_string()))
+}
+
 fn zia_read_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = coerce_path(ctx, args.first(), "Zia.readFile")?;
+    check_read_perm(ctx, &path)?;
     let (id, promise) = create_deferred(ctx)?;
     spawn_read_file(ctx, id, path);
     Ok(promise)
@@ -178,6 +197,7 @@ fn zia_read_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 
 fn zia_read_text_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = coerce_path(ctx, args.first(), "Zia.readTextFile")?;
+    check_read_perm(ctx, &path)?;
     let (id, promise) = create_deferred(ctx)?;
     spawn_read_text_file(ctx, id, path);
     Ok(promise)
@@ -186,6 +206,7 @@ fn zia_read_text_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Val
 fn zia_write_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = coerce_path(ctx, args.first(), "Zia.writeFile")?;
     let data = coerce_bytes(ctx, args.get(1), "Zia.writeFile")?;
+    check_write_perm(ctx, &path)?;
     let (id, promise) = create_deferred(ctx)?;
     spawn_write_file(ctx, id, path, data);
     Ok(promise)
@@ -193,6 +214,7 @@ fn zia_write_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
 
 fn zia_stat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = coerce_path(ctx, args.first(), "Zia.stat")?;
+    check_read_perm(ctx, &path)?;
     let (id, promise) = create_deferred(ctx)?;
     spawn_stat(ctx, id, path);
     Ok(promise)
