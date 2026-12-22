@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zia-cli",
+    "crates/zia-core",
+    "crates/zia-ops",
+    "crates/zia-ts",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+repository = "https://github.com/spellsaif/zia"
+
+[workspace.dependencies]
+# Pinned to spellsaif/lumen HEAD so future telemetry/GC patches stay traceable.
+# `intl` and `temporal` stay opt-in to keep builds, binaries, and cold starts lean.
+lumen = { git = "https://github.com/spellsaif/lumen.git", rev = "abe9573270989094157662040d877807a52aab9e", default-features = false, features = ["embed"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

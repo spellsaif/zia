@@ -1,0 +1,19 @@
+[package]
+name = "zia-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Opt-in ECMA-402 (Intl + CLDR tables; largest binary-size contributor).
+intl = ["lumen/intl"]
+# Opt-in TC39 Temporal proposal globals.
+temporal = ["lumen/temporal"]
+
+[dependencies]
+lumen.workspace = true
+
+[lints]
+workspace = true
