@@ -13,6 +13,7 @@ intl = ["lumen/intl"]
 temporal = ["lumen/temporal"]
 
 [dependencies]
+compio.workspace = true
 lumen.workspace = true
 
 [lints]

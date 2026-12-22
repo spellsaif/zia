@@ -1,13 +1,38 @@
-//! Core thread-local runtime embedding `lumen` (and later `compio`).
+//! Core thread-local runtime embedding `lumen` and `compio`.
 //!
 //! This crate isolates `lumen::embed` behind Zia's own types so upstream engine
 //! churn stays contained to a single boundary.
 
 use std::fmt;
+use std::rc::Rc;
 
 pub use lumen::bytecode::Tier;
 pub use lumen::embed::{Ctx, NativeFn, OpState, Value};
 pub use lumen::{Completion, Engine, ParseError};
+
+pub mod event_loop;
+pub mod promise;
+
+pub use event_loop::{
+    cancel_timer, create_deferred, schedule_timer, settle_promise_after, TimerId,
+};
+use event_loop::{
+    host_value_to_js, spawn_command, AsyncCommand, CompletionEvent, CompletionQueue, EventLoopState,
+};
+pub use promise::{HostValue, PromiseId, PromiseTable};
+
+/// Internal JS helper that creates a `(promise, resolve, reject)` triple without
+/// polluting `globalThis`.
+const DEFERRED_FACTORY_JS: &str = r#"
+(() => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return [promise, resolve, reject];
+})
+"#;
 
 /// Configuration for a single-thread [`Runtime`] instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,10 +120,13 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-/// Single-threaded JavaScript runtime owning one `lumen::Engine` isolate.
+/// Single-threaded JavaScript runtime owning one `lumen::Engine` isolate and a lazily
+/// initialized thread-local `compio` I/O loop.
 pub struct Runtime {
     engine: Engine,
     tier: Tier,
+    io_runtime: Option<compio::runtime::Runtime>,
+    completions: Rc<CompletionQueue>,
 }
 
 impl Default for Runtime {
@@ -117,19 +145,38 @@ impl Runtime {
     pub fn with_config(config: RuntimeConfig) -> Self {
         let mut engine = Engine::new();
         engine.set_tier(config.tier);
-        engine
-            .ctx()
-            .op_state()
-            .put(ConsoleState::new(Box::new(StdioSink)));
+
+        let deferred_factory = match engine
+            .eval_value(DEFERRED_FACTORY_JS)
+            .expect("deferred factory JS must parse")
+        {
+            Ok(factory) => factory,
+            Err(_) => panic!("deferred factory JS must evaluate"),
+        };
+
+        {
+            let state = engine.ctx().op_state();
+            state.put(ConsoleState::new(Box::new(StdioSink)));
+            state.put(EventLoopState::default());
+            state.put(PromiseTable::new(deferred_factory));
+        }
+
         Self {
             engine,
             tier: config.tier,
+            io_runtime: None,
+            completions: Rc::new(CompletionQueue::default()),
         }
     }
 
     /// Returns the execution tier configured for this runtime.
     pub fn tier(&self) -> Tier {
         self.tier
+    }
+
+    /// Whether the underlying `compio` I/O runtime has been lazily initialized.
+    pub fn has_initialized_io_loop(&self) -> bool {
+        self.io_runtime.is_some()
     }
 
     /// Replaces the sink used by `console.*` output.
@@ -147,7 +194,8 @@ impl Runtime {
         self.engine.define_namespace(name, ops);
     }
 
-    /// Evaluates a JavaScript source string, drains microtasks, and checks unhandled rejections.
+    /// Evaluates a JavaScript source string, drains microtasks, and drives the `compio`
+    /// event loop until all live timers and pending host promises settle.
     pub fn eval_script(&mut self, source: &str) -> Result<String, RuntimeError> {
         let value = match self.engine.eval_value(source) {
             Err(parse_err) => {
@@ -163,8 +211,14 @@ impl Runtime {
             Ok(Ok(value)) => value,
         };
 
-        self.engine.run_microtasks();
+        self.drain_microtasks_and_check_rejections()?;
+        self.drive_event_loop()?;
 
+        Ok(format_value_lossy(self.engine.ctx(), &value))
+    }
+
+    fn drain_microtasks_and_check_rejections(&mut self) -> Result<(), RuntimeError> {
+        self.engine.run_microtasks();
         let rejections = self.engine.take_unhandled_rejections();
         if !rejections.is_empty() {
             let ctx = self.engine.ctx();
@@ -174,8 +228,147 @@ impl Runtime {
                 .collect();
             return Err(RuntimeError::UnhandledRejection { messages });
         }
+        Ok(())
+    }
 
-        Ok(format_value_lossy(self.engine.ctx(), &value))
+    fn has_live_work(&mut self) -> bool {
+        let state = self.engine.ctx().op_state();
+        let loop_active = state
+            .get::<EventLoopState>()
+            .is_some_and(|s| s.has_timers() || s.has_commands());
+        let promises_active = state.get::<PromiseTable>().is_some_and(|p| !p.is_empty());
+        loop_active || promises_active
+    }
+
+    fn ensure_io_runtime(&mut self) -> Result<&compio::runtime::Runtime, RuntimeError> {
+        if self.io_runtime.is_none() {
+            let rt = compio::runtime::Runtime::new().map_err(|err| RuntimeError::Thrown {
+                message: format!("failed to initialize compio event loop: {err}"),
+            })?;
+            self.io_runtime = Some(rt);
+        }
+        Ok(self.io_runtime.as_ref().expect("just initialized"))
+    }
+
+    fn flush_commands(&mut self) -> Result<(), RuntimeError> {
+        let cmds = self
+            .engine
+            .ctx()
+            .op_state()
+            .get_mut::<EventLoopState>()
+            .map(EventLoopState::drain_commands)
+            .unwrap_or_default();
+
+        if cmds.is_empty() {
+            return Ok(());
+        }
+
+        let queue = Rc::clone(&self.completions);
+        let io_rt = self.ensure_io_runtime()?;
+        for cmd in cmds {
+            spawn_command(io_rt, cmd, &queue);
+        }
+        Ok(())
+    }
+
+    fn drive_event_loop(&mut self) -> Result<(), RuntimeError> {
+        while self.has_live_work() {
+            self.flush_commands()?;
+
+            // A command may have been cancelled or no task was scheduled to settle a Promise.
+            if !self.has_live_work() || !self.completions.has_in_flight_or_ready() {
+                break;
+            }
+
+            let event = loop {
+                if let Some(ev) = self.completions.pop() {
+                    break ev;
+                }
+                let queue = Rc::clone(&self.completions);
+                let io_rt = self.ensure_io_runtime()?;
+                io_rt.block_on(queue.wait_for_event());
+            };
+
+            self.dispatch_completion(event)?;
+            self.drain_microtasks_and_check_rejections()?;
+        }
+
+        Ok(())
+    }
+
+    fn dispatch_completion(&mut self, event: CompletionEvent) -> Result<(), RuntimeError> {
+        match event {
+            CompletionEvent::FireTimer { id } => {
+                let entry = self
+                    .engine
+                    .ctx()
+                    .op_state()
+                    .get_mut::<EventLoopState>()
+                    .and_then(|s| s.take_timer(id));
+
+                let Some(entry) = entry else {
+                    // Timer was cancelled after its sleep command was spawned.
+                    return Ok(());
+                };
+
+                let callback = entry.callback.clone();
+                let args = entry.args.clone();
+
+                // Reschedule repeating intervals before running the callback so the
+                // callback can reliably call `clearInterval(id)`.
+                if let Some(period) = entry.repeat {
+                    if let Some(state) = self.engine.ctx().op_state().get_mut::<EventLoopState>() {
+                        state.reinsert_timer(id, entry);
+                        state.queue_command(AsyncCommand::Sleep {
+                            id,
+                            duration: period,
+                        });
+                    }
+                }
+
+                if let Err(thrown) = self
+                    .engine
+                    .call_function(&callback, Value::Undefined, &args)
+                {
+                    let message = format_value_lossy(self.engine.ctx(), &thrown);
+                    return Err(RuntimeError::Thrown { message });
+                }
+            }
+            CompletionEvent::SettlePromise { id, outcome } => {
+                let pair = self
+                    .engine
+                    .ctx()
+                    .op_state()
+                    .get_mut::<PromiseTable>()
+                    .and_then(|t| t.take(id));
+
+                let Some((resolve, reject)) = pair else {
+                    return Ok(());
+                };
+
+                let (callee, arg) = match outcome {
+                    Ok(host_val) => {
+                        let js_val =
+                            host_value_to_js(self.engine.ctx(), host_val).map_err(|thrown| {
+                                RuntimeError::Thrown {
+                                    message: format_value_lossy(self.engine.ctx(), &thrown),
+                                }
+                            })?;
+                        (resolve, js_val)
+                    }
+                    Err(err_msg) => {
+                        let err_obj = self.engine.ctx().make_error("Error", err_msg);
+                        (reject, err_obj)
+                    }
+                };
+
+                if let Err(thrown) = self.engine.call_function(&callee, Value::Undefined, &[arg]) {
+                    let message = format_value_lossy(self.engine.ctx(), &thrown);
+                    return Err(RuntimeError::Thrown { message });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
