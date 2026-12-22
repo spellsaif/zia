@@ -18,6 +18,9 @@ repository = "https://github.com/spellsaif/zia"
 # `intl` and `temporal` stay opt-in to keep builds, binaries, and cold starts lean.
 lumen = { git = "https://github.com/spellsaif/lumen.git", rev = "abe9573270989094157662040d877807a52aab9e", default-features = false, features = ["embed"] }
 
+zia-core = { path = "crates/zia-core" }
+zia-ops = { path = "crates/zia-ops" }
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

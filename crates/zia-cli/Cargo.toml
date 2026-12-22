@@ -10,6 +10,8 @@ name = "zia"
 path = "src/main.rs"
 
 [dependencies]
+zia-core.workspace = true
+zia-ops.workspace = true
 
 [lints]
 workspace = true
