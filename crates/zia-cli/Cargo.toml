@@ -1,0 +1,15 @@
+[package]
+name = "zia-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "zia"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
