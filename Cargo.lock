@@ -10,6 +10,10 @@ source = "git+https://github.com/spellsaif/lumen.git?rev=abe95732709890941576620
 [[package]]
 name = "zia-cli"
 version = "0.1.0"
+dependencies = [
+ "zia-core",
+ "zia-ops",
+]
 
 [[package]]
 name = "zia-core"
@@ -21,6 +25,9 @@ dependencies = [
 [[package]]
 name = "zia-ops"
 version = "0.1.0"
+dependencies = [
+ "zia-core",
+]
 
 [[package]]
 name = "zia-ts"
