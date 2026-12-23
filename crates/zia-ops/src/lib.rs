@@ -9,10 +9,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use zia_core::{
-    bind_reuseport_listener, cancel_timer, close_http_server, create_deferred, reply_http_request,
-    schedule_timer, spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat,
-    spawn_write_file, start_http_server, ConsoleState, Ctx, HttpRequestId, HttpResponse,
-    Permissions, Runtime, ServerId, TimerId, Value,
+    bind_reuseport_listener, cancel_timer, close_http_server, create_deferred,
+    load_tls_acceptor_from_paths, normalize_tls_domain, reply_http_request, schedule_timer,
+    spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file,
+    start_http_server, ConsoleState, Ctx, HttpRequestId, HttpResponse, Permissions, Runtime,
+    ServerId, TimerId, Value,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
@@ -48,7 +49,7 @@ pub fn install_core(rt: &mut Runtime) {
     rt.eval_bootstrap(include_str!("web_http.js"))
         .expect("web_http.js bootstrap must execute cleanly");
 
-    rt.define_global("__ziaHttpStart", 3, zia_http_start);
+    rt.define_global("__ziaHttpStart", 5, zia_http_start);
     rt.define_global("__ziaHttpClose", 1, zia_http_close);
     rt.define_global("__ziaHttpReply", 5, zia_http_reply);
     rt.define_global("__ziaHttpFail", 2, zia_http_fail);
@@ -337,6 +338,28 @@ fn zia_http_start(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
         return Err(ctx.make_error("TypeError", "Zia.serve requires a handler function"));
     }
 
+    let cert_arg = args
+        .get(3)
+        .filter(|v| !matches!(v, Value::Undefined | Value::Null));
+    let key_arg = args
+        .get(4)
+        .filter(|v| !matches!(v, Value::Undefined | Value::Null));
+    let tls_acceptor = match (cert_arg, key_arg) {
+        (Some(cert_val), Some(key_val)) => {
+            let cert_path = PathBuf::from(ctx.coerce_string(cert_val)?.as_ref());
+            let key_path = PathBuf::from(ctx.coerce_string(key_val)?.as_ref());
+            check_read_perm(ctx, &cert_path)?;
+            check_read_perm(ctx, &key_path)?;
+            let acceptor = load_tls_acceptor_from_paths(&cert_path, &key_path)
+                .map_err(|err| ctx.make_error("Error", err))?;
+            Some(acceptor)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ctx.make_error("TypeError", "Zia.serve TLS requires both cert and key"));
+        }
+    };
+
     check_net_perm(ctx, &hostname, port)?;
 
     let addr = format!("{hostname}:{port}")
@@ -350,8 +373,13 @@ fn zia_http_start(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     let bound = listener
         .local_addr()
         .map_err(|err| ctx.make_error("Error", format!("failed to read local address: {err}")))?;
-    let base_url = format!("http://{hostname}:{}", bound.port());
-    let server_id = start_http_server(ctx, base_url, handler, listener);
+    let scheme = if tls_acceptor.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let base_url = format!("{scheme}://{hostname}:{}", bound.port());
+    let server_id = start_http_server(ctx, base_url, handler, listener, tls_acceptor);
 
     let info = Value::Obj(ctx.new_object());
     ctx.member_set(&info, "id", Value::Num(server_id as f64))?;
@@ -440,24 +468,25 @@ fn zia_fetch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     let parsed = url::Url::parse(&raw_url)
         .map_err(|_| ctx.make_error("TypeError", format!("Invalid URL: {raw_url}")))?;
 
-    match parsed.scheme() {
-        "http" => {}
-        "https" => {
-            return Err(ctx.make_error(
-                "TypeError",
-                "https: URLs are not supported yet (TLS support pending)",
-            ));
-        }
+    let use_tls = match parsed.scheme() {
+        "http" => false,
+        "https" => true,
         other => {
             return Err(ctx.make_error("TypeError", format!("Unsupported URL scheme: {other}:")));
         }
-    }
+    };
 
     let host = parsed
         .host_str()
         .ok_or_else(|| ctx.make_error("TypeError", format!("URL missing host: {raw_url}")))?
         .to_string();
-    let port = parsed.port_or_known_default().unwrap_or(80);
+    let tls_domain = if use_tls {
+        Some(normalize_tls_domain(&host).map_err(|err| ctx.make_error("TypeError", err))?)
+    } else {
+        None
+    };
+    let default_port = if use_tls { 443 } else { 80 };
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
     let host_header = match parsed.port() {
         Some(p) => format!("{host}:{p}"),
         None => host.clone(),
@@ -521,6 +550,16 @@ fn zia_fetch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         })?;
 
     let (id, promise) = create_deferred(ctx)?;
-    spawn_fetch_http(ctx, id, addr, method, target, host_header, headers, body);
+    spawn_fetch_http(
+        ctx,
+        id,
+        addr,
+        method,
+        target,
+        host_header,
+        headers,
+        body,
+        tls_domain,
+    );
     Ok(promise)
 }

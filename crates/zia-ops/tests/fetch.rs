@@ -187,12 +187,6 @@ fn fetch_rejects_unsupported_scheme_and_connection_refused() {
         r#"
         (async () => {
             try {
-                await fetch("https://example.com/");
-                console.log("UNEXPECTED");
-            } catch (e) {
-                console.log("scheme:" + e.message.toLowerCase().includes("https"));
-            }
-            try {
                 await fetch("ftp://example.com/");
                 console.log("UNEXPECTED");
             } catch (e) {
@@ -203,5 +197,5 @@ fn fetch_rejects_unsupported_scheme_and_connection_refused() {
     )
     .expect("unsupported schemes should reject cleanly");
 
-    assert_eq!(out.stdout(), vec!["scheme:true", "ftp:true"]);
+    assert_eq!(out.stdout(), vec!["ftp:true"]);
 }

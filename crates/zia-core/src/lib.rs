@@ -16,6 +16,7 @@ pub mod http;
 pub mod memory;
 pub mod permissions;
 pub mod promise;
+pub mod tls;
 
 pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig};
 pub use event_loop::{
@@ -33,6 +34,7 @@ pub use http::{
 pub use memory::{MemoryBudget, MemoryGovernor, MemorySnapshot, PressureLevel};
 pub use permissions::{AllowRule, PermissionDenied, Permissions};
 pub use promise::{HostValue, PromiseId, PromiseTable};
+pub use tls::{load_tls_acceptor_from_paths, normalize_tls_domain};
 
 /// Internal JS helper that creates a `(promise, resolve, reject)` triple without
 /// polluting `globalThis`.
@@ -203,6 +205,15 @@ impl Runtime {
             .ctx()
             .op_state()
             .put(MemoryGovernor::new(budget));
+    }
+
+    /// Trusts the supplied PEM root CA certificate(s) in addition to WebPKI roots for `fetch()`.
+    pub fn set_tls_ca_pem(&mut self, ca_pem: &[u8]) -> Result<(), String> {
+        let config = tls::client_config_with_extra_ca_pem(ca_pem)?;
+        if let Some(state) = self.engine.ctx().op_state().get_mut::<EventLoopState>() {
+            state.set_tls_client_config(config);
+        }
+        Ok(())
     }
 
     /// Returns a point-in-time memory telemetry snapshot for this isolate.

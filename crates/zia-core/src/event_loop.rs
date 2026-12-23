@@ -6,10 +6,12 @@ use std::future::poll_fn;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use compio::io::{AsyncRead, AsyncWriteExt};
+use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use compio::tls::{TlsAcceptor, TlsConnector};
 use compio::BufResult;
 use lumen::embed::{Ctx, Value};
 
@@ -18,6 +20,7 @@ use crate::http::{
     HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES,
 };
 use crate::promise::{HostValue, PromiseId, PromiseTable};
+use crate::tls;
 
 /// Monotonic, never-reused identifier for a scheduled timer (starts at 1).
 pub type TimerId = u64;
@@ -100,6 +103,7 @@ pub enum AsyncCommand {
         server_id: ServerId,
         listener: StdTcpListener,
         closed: Rc<Cell<bool>>,
+        tls_acceptor: Option<TlsAcceptor>,
     },
     FetchHttp {
         id: PromiseId,
@@ -109,6 +113,7 @@ pub enum AsyncCommand {
         host_header: String,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
+        tls: Option<(TlsConnector, String)>,
     },
 }
 
@@ -189,10 +194,22 @@ pub struct EventLoopState {
     servers: HashMap<ServerId, HttpServerEntry>,
     pending_replies: HashMap<HttpRequestId, Rc<HttpReplySlot>>,
     promise_io_bytes: HashMap<PromiseId, usize>,
+    tls_client_config: Option<Arc<rustls::ClientConfig>>,
     commands: VecDeque<AsyncCommand>,
 }
 
 impl EventLoopState {
+    pub fn set_tls_client_config(&mut self, config: Arc<rustls::ClientConfig>) {
+        self.tls_client_config = Some(config);
+    }
+
+    pub fn tls_client_config(&self) -> Arc<rustls::ClientConfig> {
+        self.tls_client_config
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(tls::default_client_config)
+    }
+
     pub fn track_promise_io_bytes(&mut self, id: PromiseId, bytes: usize) {
         self.promise_io_bytes.insert(id, bytes);
     }
@@ -233,6 +250,7 @@ impl EventLoopState {
         base_url: String,
         handler: Value,
         listener: StdTcpListener,
+        tls_acceptor: Option<TlsAcceptor>,
     ) -> ServerId {
         self.next_server_id += 1;
         let server_id = self.next_server_id;
@@ -249,6 +267,7 @@ impl EventLoopState {
             server_id,
             listener,
             closed,
+            tls_acceptor,
         });
         server_id
     }
@@ -312,8 +331,8 @@ impl EventLoopState {
 /// into Web `Request` objects and invokes the user's `Zia.serve` handler.
 pub struct HttpDispatcher(pub Value);
 
-async fn serve_connection(
-    mut stream: compio::net::TcpStream,
+async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     server_id: ServerId,
     queue: Rc<CompletionQueue>,
 ) {
@@ -342,6 +361,8 @@ async fn serve_connection(
             Err(err_msg) => {
                 let wire = serialize_http_response(&HttpResponse::bad_request(err_msg), false);
                 let _ = stream.write_all(wire).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
                 return;
             }
         };
@@ -357,7 +378,11 @@ async fn serve_connection(
         let response = reply.wait().await;
         let wire = serialize_http_response(&response, keep_alive);
         let BufResult(write_res, _) = stream.write_all(wire).await;
-        if write_res.is_err() || !keep_alive {
+        if write_res.is_err() || stream.flush().await.is_err() {
+            return;
+        }
+        if !keep_alive {
+            let _ = stream.shutdown().await;
             return;
         }
     }
@@ -454,6 +479,7 @@ pub fn spawn_command(
             server_id,
             listener,
             closed,
+            tls_acceptor,
         } => {
             io_rt
                 .spawn(async move {
@@ -467,8 +493,18 @@ pub fn spawn_command(
                                     break;
                                 }
                                 let q = Rc::clone(&queue);
-                                compio::runtime::spawn(serve_connection(stream, server_id, q))
-                                    .detach();
+                                let acceptor = tls_acceptor.clone();
+                                compio::runtime::spawn(async move {
+                                    if let Some(acceptor) = acceptor {
+                                        let Ok(tls_stream) = acceptor.accept(stream).await else {
+                                            return;
+                                        };
+                                        serve_connection(tls_stream, server_id, q).await;
+                                    } else {
+                                        serve_connection(stream, server_id, q).await;
+                                    }
+                                })
+                                .detach();
                             }
                             Err(_) => break,
                         }
@@ -484,11 +520,13 @@ pub fn spawn_command(
             host_header,
             headers,
             body,
+            tls,
         } => {
             io_rt
                 .spawn(async move {
                     let outcome =
-                        run_http_fetch(addr, &method, &target, &host_header, &headers, &body).await;
+                        run_http_fetch(addr, &method, &target, &host_header, &headers, &body, tls)
+                            .await;
                     queue.push(CompletionEvent::SettlePromise { id, outcome });
                 })
                 .detach();
@@ -496,21 +534,16 @@ pub fn spawn_command(
     }
 }
 
-async fn run_http_fetch(
-    addr: SocketAddr,
-    method: &str,
-    target: &str,
-    host_header: &str,
-    headers: &[(String, String)],
-    body: &[u8],
+async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    req_bytes: Vec<u8>,
 ) -> Result<HostValue, String> {
-    let mut stream = compio::net::TcpStream::connect(addr)
-        .await
-        .map_err(|err| format!("fetch connect to {addr} failed: {err}"))?;
-
-    let req_bytes = serialize_http_request(method, target, host_header, headers, body);
     let BufResult(write_res, _) = stream.write_all(req_bytes).await;
     write_res.map_err(|err| format!("fetch write failed: {err}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|err| format!("fetch flush failed: {err}"))?;
 
     let max_total = MAX_HEADER_BYTES + MAX_BODY_BYTES;
     let mut raw = Vec::new();
@@ -546,6 +579,31 @@ async fn run_http_fetch(
     ]))
 }
 
+async fn run_http_fetch(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    host_header: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    tls: Option<(TlsConnector, String)>,
+) -> Result<HostValue, String> {
+    let stream = compio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|err| format!("fetch connect to {addr} failed: {err}"))?;
+    let req_bytes = serialize_http_request(method, target, host_header, headers, body);
+
+    if let Some((connector, domain)) = tls {
+        let tls_stream = connector
+            .connect(&domain, stream)
+            .await
+            .map_err(|err| format!("TLS handshake failed for {domain}: {err}"))?;
+        exchange_http(tls_stream, req_bytes).await
+    } else {
+        exchange_http(stream, req_bytes).await
+    }
+}
+
 /// Schedules a timer on the current runtime's event loop.
 pub fn schedule_timer(
     ctx: &mut Ctx,
@@ -576,12 +634,13 @@ pub fn start_http_server(
     base_url: String,
     handler: Value,
     listener: StdTcpListener,
+    tls_acceptor: Option<TlsAcceptor>,
 ) -> ServerId {
     let state = ctx
         .op_state()
         .get_mut::<EventLoopState>()
         .expect("EventLoopState must be installed in Runtime");
-    state.register_http_server(base_url, handler, listener)
+    state.register_http_server(base_url, handler, listener, tls_acceptor)
 }
 
 /// Closes a running HTTP server registered via [`start_http_server`].
@@ -685,7 +744,7 @@ pub fn spawn_stat(ctx: &mut Ctx, id: PromiseId, path: PathBuf) {
     state.queue_command(AsyncCommand::Stat { id, path });
 }
 
-/// Queues an outbound HTTP/1.1 fetch on `compio::net`.
+/// Queues an outbound HTTP/1.1 (or HTTPS over rustls) fetch on `compio::net`.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_fetch_http(
     ctx: &mut Ctx,
@@ -696,11 +755,16 @@ pub fn spawn_fetch_http(
     host_header: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    tls_domain: Option<String>,
 ) {
     let state = ctx
         .op_state()
         .get_mut::<EventLoopState>()
         .expect("EventLoopState must be installed in Runtime");
+    let tls = tls_domain.map(|domain| {
+        let connector = tls::connector_from_config(state.tls_client_config());
+        (connector, domain)
+    });
     state.queue_command(AsyncCommand::FetchHttp {
         id,
         addr,
@@ -709,6 +773,7 @@ pub fn spawn_fetch_http(
         host_header,
         headers,
         body,
+        tls,
     });
 }
 
