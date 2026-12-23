@@ -3,17 +3,60 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
+use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
+use compio::io::{AsyncRead, AsyncWriteExt};
+use compio::BufResult;
 use lumen::embed::{Ctx, Value};
 
+use crate::http::{parse_http_request, serialize_http_response, HttpRequest, HttpResponse};
 use crate::promise::{HostValue, PromiseId, PromiseTable};
 
 /// Monotonic, never-reused identifier for a scheduled timer (starts at 1).
 pub type TimerId = u64;
+/// Monotonic, never-reused identifier for a running HTTP server (starts at 1).
+pub type ServerId = u64;
+/// Monotonic, never-reused identifier for an in-flight HTTP request (starts at 1).
+pub type HttpRequestId = u64;
+
+/// Single-threaded oneshot slot carrying an [`HttpResponse`] back to a `compio` connection task.
+#[derive(Default)]
+pub struct HttpReplySlot {
+    response: RefCell<Option<HttpResponse>>,
+    waker: RefCell<Option<Waker>>,
+}
+
+impl HttpReplySlot {
+    pub fn send(&self, response: HttpResponse) {
+        *self.response.borrow_mut() = Some(response);
+        if let Some(waker) = self.waker.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+
+    pub async fn wait(&self) -> HttpResponse {
+        poll_fn(|cx| {
+            if let Some(resp) = self.response.borrow_mut().take() {
+                Poll::Ready(resp)
+            } else {
+                *self.waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+/// Active HTTP server registration held on the JS thread.
+pub struct HttpServerEntry {
+    pub base_url: String,
+    pub handler: Value,
+    pub closed: Rc<Cell<bool>>,
+}
 
 /// A scheduled `setTimeout` / `setInterval` callback entry.
 pub struct TimerEntry {
@@ -50,6 +93,11 @@ pub enum AsyncCommand {
         id: PromiseId,
         path: PathBuf,
     },
+    ServeHttp {
+        server_id: ServerId,
+        listener: StdTcpListener,
+        closed: Rc<Cell<bool>>,
+    },
 }
 
 /// Event delivered back to the JS thread when a `compio` future completes.
@@ -60,6 +108,11 @@ pub enum CompletionEvent {
     SettlePromise {
         id: PromiseId,
         outcome: Result<HostValue, String>,
+    },
+    HandleHttpRequest {
+        server_id: ServerId,
+        request: HttpRequest,
+        reply: Rc<HttpReplySlot>,
     },
 }
 
@@ -88,6 +141,15 @@ impl CompletionQueue {
         }
     }
 
+    /// Enqueues a recurring event (e.g. an incoming HTTP request from an accept loop)
+    /// without decrementing the one-shot `in_flight` counter.
+    pub fn push_stream_event(&self, event: CompletionEvent) {
+        self.events.borrow_mut().push_back(event);
+        if let Some(waker) = self.waker.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+
     pub fn pop(&self) -> Option<CompletionEvent> {
         self.events.borrow_mut().pop_front()
     }
@@ -105,11 +167,15 @@ impl CompletionQueue {
     }
 }
 
-/// Thread-local timer registry and pending `compio` command queue stored in `OpState`.
+/// Thread-local timer registry, HTTP servers, and pending `compio` commands stored in `OpState`.
 #[derive(Default)]
 pub struct EventLoopState {
     next_timer_id: TimerId,
+    next_server_id: ServerId,
+    next_request_id: HttpRequestId,
     timers: HashMap<TimerId, TimerEntry>,
+    servers: HashMap<ServerId, HttpServerEntry>,
+    pending_replies: HashMap<HttpRequestId, Rc<HttpReplySlot>>,
     commands: VecDeque<AsyncCommand>,
 }
 
@@ -142,6 +208,57 @@ impl EventLoopState {
         self.timers.remove(&id).is_some()
     }
 
+    pub fn register_http_server(
+        &mut self,
+        base_url: String,
+        handler: Value,
+        listener: StdTcpListener,
+    ) -> ServerId {
+        self.next_server_id += 1;
+        let server_id = self.next_server_id;
+        let closed = Rc::new(Cell::new(false));
+        self.servers.insert(
+            server_id,
+            HttpServerEntry {
+                base_url,
+                handler,
+                closed: Rc::clone(&closed),
+            },
+        );
+        self.commands.push_back(AsyncCommand::ServeHttp {
+            server_id,
+            listener,
+            closed,
+        });
+        server_id
+    }
+
+    pub fn close_http_server(&mut self, id: ServerId) -> bool {
+        if let Some(entry) = self.servers.remove(&id) {
+            entry.closed.set(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_server(&self, id: ServerId) -> Option<(String, Value)> {
+        self.servers
+            .get(&id)
+            .map(|e| (e.base_url.clone(), e.handler.clone()))
+    }
+
+    pub fn insert_http_reply(&mut self, slot: Rc<HttpReplySlot>) -> HttpRequestId {
+        self.next_request_id += 1;
+        let id = self.next_request_id;
+        self.pending_replies.insert(id, slot);
+        id
+    }
+
+    pub fn take_http_reply(&mut self, id: HttpRequestId) -> Option<Rc<HttpReplySlot>> {
+        self.pending_replies.remove(&id)
+    }
+
     pub fn queue_command(&mut self, cmd: AsyncCommand) {
         self.commands.push_back(cmd);
     }
@@ -158,12 +275,71 @@ impl EventLoopState {
         !self.timers.is_empty()
     }
 
+    pub fn has_servers(&self) -> bool {
+        !self.servers.is_empty()
+    }
+
     pub fn take_timer(&mut self, id: TimerId) -> Option<TimerEntry> {
         self.timers.remove(&id)
     }
 
     pub fn reinsert_timer(&mut self, id: TimerId, entry: TimerEntry) {
         self.timers.insert(id, entry);
+    }
+}
+
+/// Internal JS bridge function stored in `OpState` that turns incoming HTTP requests
+/// into Web `Request` objects and invokes the user's `Zia.serve` handler.
+pub struct HttpDispatcher(pub Value);
+
+async fn serve_connection(
+    mut stream: compio::net::TcpStream,
+    server_id: ServerId,
+    queue: Rc<CompletionQueue>,
+) {
+    let mut pending = Vec::<u8>::new();
+    let mut scratch = vec![0u8; 8192];
+
+    loop {
+        let parsed = match parse_http_request(&pending) {
+            Ok(Some((req, consumed))) => {
+                pending.drain(..consumed);
+                req
+            }
+            Ok(None) => {
+                scratch.clear();
+                scratch.resize(8192, 0);
+                let BufResult(res, buf) = stream.read(scratch).await;
+                scratch = buf;
+                match res {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        pending.extend_from_slice(&scratch[..n]);
+                        continue;
+                    }
+                }
+            }
+            Err(err_msg) => {
+                let wire = serialize_http_response(&HttpResponse::bad_request(err_msg), false);
+                let _ = stream.write_all(wire).await;
+                return;
+            }
+        };
+
+        let keep_alive = parsed.keep_alive;
+        let reply = Rc::new(HttpReplySlot::default());
+        queue.push_stream_event(CompletionEvent::HandleHttpRequest {
+            server_id,
+            request: parsed,
+            reply: Rc::clone(&reply),
+        });
+
+        let response = reply.wait().await;
+        let wire = serialize_http_response(&response, keep_alive);
+        let BufResult(write_res, _) = stream.write_all(wire).await;
+        if write_res.is_err() || !keep_alive {
+            return;
+        }
     }
 }
 
@@ -254,6 +430,32 @@ pub fn spawn_command(
                 })
                 .detach();
         }
+        AsyncCommand::ServeHttp {
+            server_id,
+            listener,
+            closed,
+        } => {
+            io_rt
+                .spawn(async move {
+                    let Ok(tcp_listener) = compio::net::TcpListener::from_std(listener) else {
+                        return;
+                    };
+                    while !closed.get() {
+                        match tcp_listener.accept().await {
+                            Ok((stream, _peer)) => {
+                                if closed.get() {
+                                    break;
+                                }
+                                let q = Rc::clone(&queue);
+                                compio::runtime::spawn(serve_connection(stream, server_id, q))
+                                    .detach();
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .detach();
+        }
     }
 }
 
@@ -279,6 +481,40 @@ pub fn cancel_timer(ctx: &mut Ctx, id: TimerId) -> bool {
         .get_mut::<EventLoopState>()
         .expect("EventLoopState must be installed in Runtime");
     state.cancel_timer(id)
+}
+
+/// Registers an already-bound `SO_REUSEPORT` listener and handler on the event loop.
+pub fn start_http_server(
+    ctx: &mut Ctx,
+    base_url: String,
+    handler: Value,
+    listener: StdTcpListener,
+) -> ServerId {
+    let state = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .expect("EventLoopState must be installed in Runtime");
+    state.register_http_server(base_url, handler, listener)
+}
+
+/// Closes a running HTTP server registered via [`start_http_server`].
+pub fn close_http_server(ctx: &mut Ctx, id: ServerId) -> bool {
+    let state = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .expect("EventLoopState must be installed in Runtime");
+    state.close_http_server(id)
+}
+
+/// Completes a pending HTTP request with an [`HttpResponse`].
+pub fn reply_http_request(ctx: &mut Ctx, request_id: HttpRequestId, response: HttpResponse) {
+    let slot = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .and_then(|s| s.take_http_reply(request_id));
+    if let Some(slot) = slot {
+        slot.send(response);
+    }
 }
 
 /// Creates a new deferred JS `Promise` registered in the runtime's [`PromiseTable`].

@@ -1,0 +1,104 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn zia_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_zia")
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().unwrap().port()
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "zia-cli-srv-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn cli_help_includes_zia_serve() {
+    let output = Command::new(zia_bin()).arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("zia serve"),
+        "missing serve usage: {stdout:?}"
+    );
+}
+
+#[test]
+fn cli_serve_spawns_workers_and_serves_concurrent_http_requests() {
+    let port = free_port();
+    let dir = unique_temp_dir("multicore");
+    let script = dir.join("server.ts");
+    fs::write(
+        &script,
+        format!(
+            r#"
+            const srv = Zia.serve({{ hostname: "127.0.0.1", port: {port} }}, (req: Request) => {{
+                const url = new URL(req.url);
+                return Response.json({{ path: url.pathname, ok: true }});
+            }});
+            console.log("READY:" + srv.port);
+            "#
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(zia_bin())
+        .args(["serve", "--workers=2", script.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zia serve");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read READY line");
+    assert!(
+        line.trim() == format!("READY:{port}"),
+        "unexpected startup line: {line:?}"
+    );
+
+    // Give second worker a brief moment to finish binding SO_REUSEPORT.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        handles.push(std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let req =
+                format!("GET /item/{i} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).unwrap();
+            (i, String::from_utf8_lossy(&buf).into_owned())
+        }));
+    }
+
+    for handle in handles {
+        let (i, resp) = handle.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "req {i} got: {resp:?}");
+        assert!(
+            resp.contains(&format!(r#""path":"/item/{i}""#)),
+            "req {i} got: {resp:?}"
+        );
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}

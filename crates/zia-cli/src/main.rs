@@ -18,7 +18,8 @@ const USAGE: &str = "\
 Zia - Pure-Rust JavaScript & TypeScript runtime
 
 Usage:
-  zia run [flags] <file>   Execute a JavaScript file
+  zia run [flags] <file>   Execute a JavaScript or TypeScript file
+  zia serve [flags] <file> Run a multi-core HTTP server (SO_REUSEPORT)
   zia eval [flags] <code>  Evaluate inline JavaScript
   zia --version, -V        Print version information
   zia --help, -h           Print this help message
@@ -30,12 +31,14 @@ Flags:
   --allow-net[=<hosts>]    Grant network access (comma-separated hosts, or all if omitted)
   --allow-env[=<vars>]     Grant env access (comma-separated names, or all if omitted)
   --jit                    Enable lumen's native JIT tier
+  --workers=<n>            Worker count for `zia serve` (default: CPU core count)
   --config=<path>          Load config from an explicit zia.json / zia.jsonc path";
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct CliFlags {
     sandbox: bool,
     jit: bool,
+    workers: Option<usize>,
     config_path: Option<PathBuf>,
     allow_read_all: bool,
     allow_read: Vec<String>,
@@ -49,6 +52,7 @@ struct CliFlags {
 
 enum Command {
     Run { flags: CliFlags, file: String },
+    Serve { flags: CliFlags, file: String },
     Eval { flags: CliFlags, code: String },
     Version,
     Help,
@@ -93,6 +97,13 @@ fn parse_flags_and_target(
             flags.allow_env_all = true;
         } else if let Some(list) = arg.strip_prefix("--allow-env=") {
             flags.allow_env.extend(split_list(list));
+        } else if let Some(n) = arg.strip_prefix("--workers=") {
+            let parsed = n
+                .parse::<usize>()
+                .ok()
+                .filter(|v| *v >= 1)
+                .ok_or_else(|| format!("invalid --workers value: {n}"))?;
+            flags.workers = Some(parsed);
         } else if let Some(path) = arg.strip_prefix("--config=") {
             flags.config_path = Some(PathBuf::from(path));
         } else if arg.starts_with('-') {
@@ -118,6 +129,10 @@ fn parse_args(args: Vec<String>) -> Result<Command, String> {
         "run" => {
             let (flags, file) = parse_flags_and_target(iter, "missing file path for `zia run`")?;
             Ok(Command::Run { flags, file })
+        }
+        "serve" => {
+            let (flags, file) = parse_flags_and_target(iter, "missing file path for `zia serve`")?;
+            Ok(Command::Serve { flags, file })
         }
         "eval" => {
             let (flags, code) =
@@ -282,6 +297,45 @@ fn execute_module(path: &std::path::Path, flags: &CliFlags) -> ExitCode {
     }
 }
 
+fn execute_serve(file: String, flags: CliFlags) -> ExitCode {
+    let workers = flags
+        .workers
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+
+    if workers == 1 {
+        return execute_module(std::path::Path::new(&file), &flags);
+    }
+
+    let mut handles = Vec::with_capacity(workers);
+    for idx in 0..workers {
+        let worker_file = file.clone();
+        let worker_flags = flags.clone();
+        let handle = std::thread::Builder::new()
+            .name(format!("zia-worker-{idx}"))
+            .spawn(move || execute_module(std::path::Path::new(&worker_file), &worker_flags));
+        match handle {
+            Ok(h) => handles.push(h),
+            Err(err) => {
+                eprintln!("error: failed to spawn worker {idx}: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    let mut exit_code = ExitCode::SUCCESS;
+    for handle in handles {
+        match handle.join() {
+            Ok(code) => {
+                if code != ExitCode::SUCCESS {
+                    exit_code = code;
+                }
+            }
+            Err(_) => exit_code = ExitCode::from(1),
+        }
+    }
+    exit_code
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = match parse_args(args) {
@@ -302,6 +356,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Run { flags, file } => execute_module(std::path::Path::new(&file), &flags),
+        Command::Serve { flags, file } => execute_serve(file, flags),
         Command::Eval { flags, code } => execute_source(&code, &flags),
     }
 }

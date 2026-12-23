@@ -12,16 +12,21 @@ pub use lumen::{Completion, Engine, ParseError};
 
 pub mod config;
 pub mod event_loop;
+pub mod http;
 pub mod permissions;
 pub mod promise;
 
 pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig};
 pub use event_loop::{
-    cancel_timer, create_deferred, schedule_timer, settle_promise_after, spawn_read_file,
-    spawn_read_text_file, spawn_stat, spawn_write_file, TimerId,
+    cancel_timer, close_http_server, create_deferred, reply_http_request, schedule_timer,
+    settle_promise_after, spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file,
+    start_http_server, HttpDispatcher, HttpRequestId, ServerId, TimerId,
 };
 use event_loop::{
     host_value_to_js, spawn_command, AsyncCommand, CompletionEvent, CompletionQueue, EventLoopState,
+};
+pub use http::{
+    bind_reuseport_listener, parse_http_request, serialize_http_response, HttpRequest, HttpResponse,
 };
 pub use permissions::{AllowRule, PermissionDenied, Permissions};
 pub use promise::{HostValue, PromiseId, PromiseTable};
@@ -295,11 +300,30 @@ impl Runtime {
         Ok(())
     }
 
+    /// Evaluates internal runtime bootstrap JavaScript and returns its completion value.
+    pub fn eval_bootstrap_value(&mut self, source: &str) -> Result<Value, RuntimeError> {
+        match self.engine.eval_value(source) {
+            Err(parse_err) => Err(RuntimeError::Parse {
+                line: parse_err.line,
+                message: parse_err.message,
+            }),
+            Ok(Err(thrown)) => Err(RuntimeError::Thrown {
+                message: format_value_lossy(self.engine.ctx(), &thrown),
+            }),
+            Ok(Ok(value)) => Ok(value),
+        }
+    }
+
+    /// Installs the internal JS HTTP dispatcher function used by `Zia.serve`.
+    pub fn set_http_dispatcher(&mut self, dispatcher: Value) {
+        self.engine.ctx().op_state().put(HttpDispatcher(dispatcher));
+    }
+
     fn has_live_work(&mut self) -> bool {
         let state = self.engine.ctx().op_state();
         let loop_active = state
             .get::<EventLoopState>()
-            .is_some_and(|s| s.has_timers() || s.has_commands());
+            .is_some_and(|s| s.has_timers() || s.has_servers() || s.has_commands());
         let promises_active = state.get::<PromiseTable>().is_some_and(|p| !p.is_empty());
         loop_active || promises_active
     }
@@ -429,6 +453,72 @@ impl Runtime {
                 if let Err(thrown) = self.engine.call_function(&callee, Value::Undefined, &[arg]) {
                     let message = format_value_lossy(self.engine.ctx(), &thrown);
                     return Err(RuntimeError::Thrown { message });
+                }
+            }
+            CompletionEvent::HandleHttpRequest {
+                server_id,
+                request,
+                reply,
+            } => {
+                let Some((base_url, handler, dispatcher, request_id)) = ({
+                    let state = self.engine.ctx().op_state();
+                    let Some(dispatcher) = state.get::<HttpDispatcher>().map(|d| d.0.clone())
+                    else {
+                        reply.send(HttpResponse::internal_error(
+                            "HTTP dispatcher is not installed",
+                        ));
+                        return Ok(());
+                    };
+                    let Some(loop_state) = state.get_mut::<EventLoopState>() else {
+                        reply.send(HttpResponse::internal_error("event loop missing"));
+                        return Ok(());
+                    };
+                    let Some((base_url, handler)) = loop_state.get_server(server_id) else {
+                        reply.send(HttpResponse::internal_error("server closed"));
+                        return Ok(());
+                    };
+                    let request_id = loop_state.insert_http_reply(Rc::clone(&reply));
+                    Some((base_url, handler, dispatcher, request_id))
+                }) else {
+                    return Ok(());
+                };
+
+                let full_url = format!("{base_url}{}", request.target);
+                let header_obj = {
+                    let ctx = self.engine.ctx();
+                    let obj = Value::Obj(ctx.new_object());
+                    for (k, v) in request.headers {
+                        let _ = ctx.member_set(&obj, &k, Value::Str(v.into()));
+                    }
+                    obj
+                };
+                let body_val = if request.body.is_empty() {
+                    Value::Null
+                } else {
+                    match self.engine.ctx().make_uint8array(&request.body) {
+                        Ok(arr) => arr,
+                        Err(_) => Value::Null,
+                    }
+                };
+
+                let args = [
+                    Value::Num(request_id as f64),
+                    handler,
+                    Value::Str(full_url.into()),
+                    Value::Str(request.method.into()),
+                    header_obj,
+                    body_val,
+                ];
+                if let Err(thrown) = self
+                    .engine
+                    .call_function(&dispatcher, Value::Undefined, &args)
+                {
+                    let msg = format_value_lossy(self.engine.ctx(), &thrown);
+                    reply_http_request(
+                        self.engine.ctx(),
+                        request_id,
+                        HttpResponse::internal_error(msg),
+                    );
                 }
             }
         }
