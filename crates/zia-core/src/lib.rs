@@ -12,6 +12,7 @@ pub use lumen::{Completion, Engine, ParseError};
 
 pub mod config;
 pub mod event_loop;
+pub mod h2_server;
 pub mod http;
 pub mod memory;
 pub mod permissions;

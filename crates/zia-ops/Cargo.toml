@@ -10,7 +10,13 @@ url.workspace = true
 zia-core.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
+compio.workspace = true
+h2.workspace = true
+http.workspace = true
 rcgen.workspace = true
+rustls.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
