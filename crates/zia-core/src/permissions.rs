@@ -196,6 +196,12 @@ fn check_path(
             target: target.display().to_string(),
         }),
         AllowRule::List(allowed) => {
+            if target.to_string_lossy().contains('\0') {
+                return Err(PermissionDenied {
+                    capability,
+                    target: target.display().to_string(),
+                });
+            }
             let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let resolved = resolve_and_canonicalize(target, &base);
             if allowed.iter().any(|root| resolved.starts_with(root)) {
