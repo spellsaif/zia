@@ -1,17 +1,66 @@
 # Zia
 
-A pure-Rust JavaScript and TypeScript runtime built on [`lumen`](https://github.com/spellsaif/lumen) and `compio` (thread-per-core completion I/O), with opt-in `--sandbox` capability permissions configured via `zia.json` / `zia.jsonc`.
+A pure-Rust JavaScript and TypeScript runtime fusing the standalone [`lumen`](https://github.com/spellsaif/lumen) engine with thread-per-core completion I/O (`compio`), opt-in `--sandbox` capabilities, and zero-config TypeScript via Oxc.
 
-See [docs/PRD.md](docs/PRD.md) for the locked architecture and phased roadmap.
+See [docs/PRD.md](docs/PRD.md) for the locked architecture and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured release numbers.
+
+## Highlights
+
+* **Pure Rust, single binary:** No C++ V8/JSC FFI boundary (`#![forbid(unsafe_code)]` enforced in `zia-cli` and `zia-ops`).
+* **Fast & lean (release baseline):** **`9.77 ms` p50 cold start**, **`12.75 MB` peak RSS** in bytecode mode.
+* **Proactor I/O:** `compio` (`io_uring` on Linux with `polling` fallback, `IOCP` on Windows, `kqueue` on macOS).
+* **Multi-core HTTP:** `zia serve` spawns isolated thread-per-core workers sharing one port via `SO_REUSEPORT`.
+* **Native TypeScript & ESM:** `oxc_transformer` type stripping + `oxc_resolver` (`tsconfig.json` `paths`, `.js` → `.ts`/`.tsx` aliases, pure-ESM `node_modules`).
+* **Opt-in Sandbox:** Zero-friction defaults; pass `--sandbox` to enforce `zia.json` / `zia.jsonc` and `--allow-*` capabilities (canonical symlink/traversal-safe paths, pre-DNS net checks).
+
+## Quickstart
+
+```sh
+# Execute JavaScript or TypeScript (unrestricted by default)
+zia run app.ts
+
+# Inline evaluation
+zia eval 'console.log("hello", 21 * 2)'
+
+# Multi-core HTTP server (defaults to CPU core count)
+zia serve --workers=4 server.ts
+
+# Opt-in capability sandbox
+zia run --sandbox --allow-read=./data --allow-net=127.0.0.1:8080 app.ts
+
+# Explicitly opt in to lumen's native JIT tier
+zia run --jit compute.ts
+```
+
+Example `zia.jsonc` (schema at [docs/zia.schema.json](docs/zia.schema.json)):
+
+```jsonc
+{
+  "$schema": "./docs/zia.schema.json",
+  "permissions": {
+    "read": ["./data"],
+    "write": ["./out"],
+    "net": ["127.0.0.1:8080"],
+    "env": ["API_KEY"]
+  },
+  "jit": "auto" // "auto" | "bytecode" | "jit"
+}
+```
+
+## Implemented APIs
+
+* **Core:** `console.log` / `warn` / `error`, `queueMicrotask`, `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`
+* **Filesystem (`Zia.*`):** `Zia.readFile`, `Zia.readTextFile`, `Zia.writeFile`, `Zia.stat` (async `compio::fs`, Two-Phase Argument Coercion)
+* **Web & Networking:** `URL`, `URLSearchParams`, `Headers`, `Request`, `Response`, `TextEncoder`, `TextDecoder`, `Zia.serve(options, handler)`, `fetch()` (`http://`; `https://` TLS pending)
 
 ## Workspace Layout
 
 | Crate | Purpose | Safety |
 | :--- | :--- | :--- |
-| `crates/zia-cli` | `zia` binary entrypoint, CLI flags, `zia.jsonc` config, worker spawning | `#![forbid(unsafe_code)]` |
-| `crates/zia-core` | Thread-local event loop (`lumen` + `compio`), Promise table, Memory Governor | Adapter boundary for `lumen` |
-| `crates/zia-ops` | Host APIs (`console`, timers, `Zia.*`, networking) | `#![forbid(unsafe_code)]` |
-| `crates/zia-ts` | TypeScript/JSX stripping (`oxc_transformer`) & module resolution (`oxc_resolver`) | Phase 3 |
+| `crates/zia-cli` | `zia` binary (`run`, `serve`, `eval`), CLI flags, `zia.jsonc` discovery, worker spawning | `#![forbid(unsafe_code)]` |
+| `crates/zia-core` | `lumen` + lazy `compio` event loop, `PromiseTable`, HTTP/1.1 codec, `Permissions`, `ZiaConfig`, `MemoryGovernor` | Adapter boundary for `lumen` |
+| `crates/zia-ops` | Host APIs (`console`, timers, `Zia.*`, Web HTTP, `Zia.serve`, `fetch`) | `#![forbid(unsafe_code)]` |
+| `crates/zia-ts` | TypeScript/JSX stripping (`oxc_transformer`) & module resolution (`oxc_resolver`) | Pure Rust |
 
 ## Development
 
@@ -21,7 +70,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Optional `lumen` features are re-exported on `zia-core` (disabled by default to keep binaries, build times, and cold starts lean):
+Optional `lumen` features are re-exported on `zia-core` (disabled by default to keep binaries and cold starts lean):
 
 ```sh
 cargo test -p zia-core --features intl,temporal
