@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
-use std::net::TcpListener as StdTcpListener;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -13,7 +13,10 @@ use compio::io::{AsyncRead, AsyncWriteExt};
 use compio::BufResult;
 use lumen::embed::{Ctx, Value};
 
-use crate::http::{parse_http_request, serialize_http_response, HttpRequest, HttpResponse};
+use crate::http::{
+    parse_http_request, parse_http_response, serialize_http_request, serialize_http_response,
+    HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES,
+};
 use crate::promise::{HostValue, PromiseId, PromiseTable};
 
 /// Monotonic, never-reused identifier for a scheduled timer (starts at 1).
@@ -97,6 +100,15 @@ pub enum AsyncCommand {
         server_id: ServerId,
         listener: StdTcpListener,
         closed: Rc<Cell<bool>>,
+    },
+    FetchHttp {
+        id: PromiseId,
+        addr: SocketAddr,
+        method: String,
+        target: String,
+        host_header: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
     },
 }
 
@@ -456,7 +468,74 @@ pub fn spawn_command(
                 })
                 .detach();
         }
+        AsyncCommand::FetchHttp {
+            id,
+            addr,
+            method,
+            target,
+            host_header,
+            headers,
+            body,
+        } => {
+            io_rt
+                .spawn(async move {
+                    let outcome =
+                        run_http_fetch(addr, &method, &target, &host_header, &headers, &body).await;
+                    queue.push(CompletionEvent::SettlePromise { id, outcome });
+                })
+                .detach();
+        }
     }
+}
+
+async fn run_http_fetch(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    host_header: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<HostValue, String> {
+    let mut stream = compio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|err| format!("fetch connect to {addr} failed: {err}"))?;
+
+    let req_bytes = serialize_http_request(method, target, host_header, headers, body);
+    let BufResult(write_res, _) = stream.write_all(req_bytes).await;
+    write_res.map_err(|err| format!("fetch write failed: {err}"))?;
+
+    let max_total = MAX_HEADER_BYTES + MAX_BODY_BYTES;
+    let mut raw = Vec::new();
+    let mut scratch = vec![0u8; 8192];
+    loop {
+        scratch.clear();
+        scratch.resize(8192, 0);
+        let BufResult(read_res, buf) = stream.read(scratch).await;
+        scratch = buf;
+        match read_res {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > max_total {
+                    return Err("fetch response exceeds maximum allowed size".to_string());
+                }
+                raw.extend_from_slice(&scratch[..n]);
+            }
+            Err(err) => return Err(format!("fetch read failed: {err}")),
+        }
+    }
+
+    let resp = parse_http_response(&raw)?;
+    let header_fields = resp
+        .headers
+        .into_iter()
+        .map(|(k, v)| (k, HostValue::Str(v)))
+        .collect();
+    Ok(HostValue::Object(vec![
+        ("status".to_string(), HostValue::Num(resp.status as f64)),
+        ("statusText".to_string(), HostValue::Str(resp.status_text)),
+        ("headers".to_string(), HostValue::Object(header_fields)),
+        ("body".to_string(), HostValue::Bytes(resp.body)),
+    ]))
 }
 
 /// Schedules a timer on the current runtime's event loop.
@@ -591,6 +670,33 @@ pub fn spawn_stat(ctx: &mut Ctx, id: PromiseId, path: PathBuf) {
         .get_mut::<EventLoopState>()
         .expect("EventLoopState must be installed in Runtime");
     state.queue_command(AsyncCommand::Stat { id, path });
+}
+
+/// Queues an outbound HTTP/1.1 fetch on `compio::net`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_fetch_http(
+    ctx: &mut Ctx,
+    id: PromiseId,
+    addr: SocketAddr,
+    method: String,
+    target: String,
+    host_header: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) {
+    let state = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .expect("EventLoopState must be installed in Runtime");
+    state.queue_command(AsyncCommand::FetchHttp {
+        id,
+        addr,
+        method,
+        target,
+        host_header,
+        headers,
+        body,
+    });
 }
 
 /// Converts a `Send`-safe [`HostValue`] into a JS [`Value`] on the isolate thread.
