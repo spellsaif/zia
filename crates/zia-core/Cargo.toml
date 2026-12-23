@@ -15,9 +15,12 @@ temporal = ["lumen/temporal"]
 [dependencies]
 compio.workspace = true
 lumen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
+webpki-roots.workspace = true
 
 [lints]
 workspace = true

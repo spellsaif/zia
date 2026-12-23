@@ -28,7 +28,15 @@
       throw new RangeError(`Invalid port: ${port}`);
     }
 
-    const info = httpStart(hostname, port, handler);
+    const hasCert = options.cert !== undefined && options.cert !== null;
+    const hasKey = options.key !== undefined && options.key !== null;
+    if (hasCert !== hasKey) {
+      throw new TypeError("Zia.serve TLS requires both cert and key");
+    }
+    const cert = hasCert ? String(options.cert) : undefined;
+    const key = hasKey ? String(options.key) : undefined;
+
+    const info = httpStart(hostname, port, handler, cert, key);
     return {
       hostname: info.hostname,
       port: info.port,
