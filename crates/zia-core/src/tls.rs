@@ -73,12 +73,13 @@ pub fn load_server_config_from_pem(
 ) -> Result<Arc<ServerConfig>, String> {
     let certs = load_certs_from_pem(cert_pem)?;
     let key = load_private_key_from_pem(key_pem)?;
-    let config = ServerConfig::builder_with_provider(ring_provider())
+    let mut config = ServerConfig::builder_with_provider(ring_provider())
         .with_safe_default_protocol_versions()
         .map_err(|err| format!("failed to configure TLS protocol versions: {err}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|err| format!("invalid TLS certificate or private key: {err}"))?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
 

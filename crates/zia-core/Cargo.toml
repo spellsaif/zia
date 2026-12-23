@@ -13,13 +13,18 @@ intl = ["lumen/intl"]
 temporal = ["lumen/temporal"]
 
 [dependencies]
+bytes.workspace = true
 compio.workspace = true
+futures-io.workspace = true
+h2.workspace = true
+http.workspace = true
 lumen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
+tokio.workspace = true
 webpki-roots.workspace = true
 
 [lints]

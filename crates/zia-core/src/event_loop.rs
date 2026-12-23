@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
+use compio::io::compat::AsyncStream;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::tls::{TlsAcceptor, TlsConnector};
 use compio::BufResult;
 use lumen::embed::{Ctx, Value};
 
+use crate::h2_server::{serve_h2_connection, TokioIo, H2_PREFACE};
 use crate::http::{
     parse_http_request, parse_http_response, serialize_http_request, serialize_http_response,
     HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES,
@@ -335,8 +337,8 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     server_id: ServerId,
     queue: Rc<CompletionQueue>,
+    mut pending: Vec<u8>,
 ) {
-    let mut pending = Vec::<u8>::new();
     let mut scratch = vec![0u8; 8192];
 
     loop {
@@ -385,6 +387,41 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             let _ = stream.shutdown().await;
             return;
         }
+    }
+}
+
+async fn dispatch_plaintext_connection(
+    mut stream: compio::net::TcpStream,
+    server_id: ServerId,
+    queue: Rc<CompletionQueue>,
+) {
+    let mut pending = Vec::<u8>::with_capacity(8192);
+    let mut scratch = vec![0u8; 8192];
+
+    while pending.len() < H2_PREFACE.len() {
+        scratch.clear();
+        scratch.resize(8192, 0);
+        let BufResult(res, buf) = stream.read(scratch).await;
+        scratch = buf;
+        match res {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                pending.extend_from_slice(&scratch[..n]);
+                let check_len = pending.len().min(H2_PREFACE.len());
+                if pending[..check_len] != H2_PREFACE[..check_len] {
+                    // Not an HTTP/2 preface; immediately fall back to HTTP/1.1 with zero extra reads.
+                    serve_connection(stream, server_id, queue, pending).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    if pending.starts_with(H2_PREFACE) {
+        let io = TokioIo::with_prefix(Box::pin(AsyncStream::new(stream)), pending);
+        serve_h2_connection(io, server_id, queue).await;
+    } else {
+        serve_connection(stream, server_id, queue, pending).await;
     }
 }
 
@@ -499,9 +536,21 @@ pub fn spawn_command(
                                         let Ok(tls_stream) = acceptor.accept(stream).await else {
                                             return;
                                         };
-                                        serve_connection(tls_stream, server_id, q).await;
+                                        if tls_stream.negotiated_alpn().as_deref()
+                                            == Some(b"h2".as_slice())
+                                        {
+                                            serve_h2_connection(
+                                                TokioIo::new(tls_stream),
+                                                server_id,
+                                                q,
+                                            )
+                                            .await;
+                                        } else {
+                                            serve_connection(tls_stream, server_id, q, Vec::new())
+                                                .await;
+                                        }
                                     } else {
-                                        serve_connection(stream, server_id, q).await;
+                                        dispatch_plaintext_connection(stream, server_id, q).await;
                                     }
                                 })
                                 .detach();
