@@ -12,6 +12,7 @@ fn pressure_level_transitions_normal_elevated_critical() {
         soft_limit_bytes: 1000,
         hard_limit_bytes: 2000,
         base_cache_bytes: 500,
+        ..MemoryBudget::default()
     });
 
     assert_eq!(gov.pressure_for_bytes(0), PressureLevel::Normal);
@@ -28,6 +29,7 @@ fn cache_budget_scales_down_under_pressure() {
         soft_limit_bytes: 1000,
         hard_limit_bytes: 2000,
         base_cache_bytes: 1024,
+        ..MemoryBudget::default()
     });
 
     assert_eq!(gov.cache_budget_for(PressureLevel::Normal), 1024);
@@ -74,6 +76,7 @@ fn governor_triggers_reclaim_when_pressure_exceeds_soft_limit() {
         soft_limit_bytes: 16 * 1024,
         hard_limit_bytes: 32 * 1024,
         base_cache_bytes: 8 * 1024,
+        ..MemoryBudget::default()
     });
     rt.eval_script("globalThis.__buf = new Uint8Array(40960);")
         .expect("alloc should succeed");
@@ -111,4 +114,27 @@ fn runtime_write_file_tracks_and_releases_io_buffer_bytes() {
         snap.io_buffer_bytes, 0,
         "in-flight write buffer accounting must return to 0 after completion"
     );
+}
+
+#[test]
+fn governor_resets_object_baseline_after_gc_to_avoid_thrashing() {
+    let mut rt = Runtime::new();
+    rt.set_memory_budget(MemoryBudget {
+        object_growth_gc_threshold: 500,
+        ..MemoryBudget::default()
+    });
+    // First evaluation initializes the baseline without collecting.
+    let init = rt.evaluate_memory_pressure();
+    assert_eq!(init.reclaim_runs, 0);
+
+    // Retain 1,000 live objects globally so GC cannot free them.
+    rt.eval_script("globalThis.__retained = Array.from({ length: 1000 }, (_, i) => ({ i }));")
+        .expect("retain script must succeed");
+
+    let first_gc = rt.evaluate_memory_pressure();
+    assert_eq!(first_gc.reclaim_runs, 1);
+
+    // Immediately re-evaluating without new growth must NOT trigger another GC scan.
+    let second_eval = rt.evaluate_memory_pressure();
+    assert_eq!(second_eval.reclaim_runs, 1);
 }

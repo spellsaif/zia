@@ -19,6 +19,10 @@ pub struct MemoryBudget {
     pub hard_limit_bytes: usize,
     /// Base cache budget when memory pressure is [`PressureLevel::Normal`].
     pub base_cache_bytes: usize,
+    /// Net live-object growth since the last collection before triggering `lumen`'s cycle GC.
+    /// Catches plain JS object and closure-environment reference cycles that allocate zero
+    /// `ArrayBuffer` bytes.
+    pub object_growth_gc_threshold: u64,
 }
 
 impl Default for MemoryBudget {
@@ -27,6 +31,7 @@ impl Default for MemoryBudget {
             soft_limit_bytes: 64 * 1024 * 1024,
             hard_limit_bytes: 128 * 1024 * 1024,
             base_cache_bytes: 16 * 1024 * 1024,
+            object_growth_gc_threshold: 16_384,
         }
     }
 }
@@ -49,6 +54,7 @@ pub struct MemorySnapshot {
 pub struct MemoryGovernor {
     budget: MemoryBudget,
     io_buffer_bytes: usize,
+    baseline_live_objects: Option<u64>,
     reclaim_runs: u64,
     last_reclaimed_objects: u64,
 }
@@ -64,6 +70,7 @@ impl MemoryGovernor {
         Self {
             budget,
             io_buffer_bytes: 0,
+            baseline_live_objects: None,
             reclaim_runs: 0,
             last_reclaimed_objects: 0,
         }
@@ -122,18 +129,30 @@ impl MemoryGovernor {
         }
     }
 
-    /// Evaluates pressure and invokes `lumen`'s host reclamation hook when at or above
-    /// `soft_limit_bytes`.
+    /// Evaluates byte pressure and live-object growth, invoking `lumen`'s refcount-based cycle
+    /// collector when either threshold is exceeded.
     pub fn evaluate_and_reclaim(&mut self, ctx: &mut Ctx) -> MemorySnapshot {
         let initial = self.snapshot(ctx);
-        if matches!(
+        let baseline = *self
+            .baseline_live_objects
+            .get_or_insert(initial.live_objects);
+        let byte_pressure = matches!(
             initial.pressure,
             PressureLevel::Elevated | PressureLevel::Critical
-        ) {
+        );
+        let object_growth = self.budget.object_growth_gc_threshold > 0
+            && initial.live_objects
+                >= baseline.saturating_add(self.budget.object_growth_gc_threshold);
+
+        if byte_pressure || object_growth {
             let reclaimed = ctx.collect_garbage_for_host().max(0) as u64;
             self.reclaim_runs += 1;
             self.last_reclaimed_objects = reclaimed;
+            let after = self.snapshot(ctx);
+            // Reset baseline to post-GC live count so genuinely live heaps do not thrash GC.
+            self.baseline_live_objects = Some(after.live_objects);
+            return after;
         }
-        self.snapshot(ctx)
+        initial
     }
 }
