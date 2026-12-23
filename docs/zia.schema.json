@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/spellsaif/zia/blob/main/docs/zia.schema.json",
+  "title": "Zia Configuration",
+  "description": "Configuration schema for zia.json / zia.jsonc.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference for editor validation."
+    },
+    "permissions": {
+      "type": "object",
+      "description": "Opt-in sandbox permissions enforced when running with --sandbox.",
+      "additionalProperties": false,
+      "properties": {
+        "read": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Allowed filesystem read paths (relative paths resolve from config directory)."
+        },
+        "write": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Allowed filesystem write paths (relative paths resolve from config directory)."
+        },
+        "net": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Allowed outbound network hosts."
+        },
+        "env": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Allowed environment variable names."
+        }
+      }
+    },
+    "jit": {
+      "type": "string",
+      "enum": ["auto", "bytecode", "jit"],
+      "default": "auto",
+      "description": "Risk-adaptive execution tier: 'auto' and 'bytecode' stay in bytecode mode; 'jit' enables native JIT."
+    }
+  }
+}

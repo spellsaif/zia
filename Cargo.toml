@@ -18,6 +18,8 @@ repository = "https://github.com/spellsaif/zia"
 # `intl` and `temporal` stay opt-in to keep builds, binaries, and cold starts lean.
 lumen = { git = "https://github.com/spellsaif/lumen.git", rev = "abe9573270989094157662040d877807a52aab9e", default-features = false, features = ["embed"] }
 compio = { version = "0.19.2", default-features = false, features = ["runtime", "time", "fs", "io-uring", "polling"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 zia-core = { path = "crates/zia-core" }
 zia-ops = { path = "crates/zia-ops" }
