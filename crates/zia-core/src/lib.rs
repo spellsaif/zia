@@ -19,14 +19,15 @@ pub mod promise;
 pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig};
 pub use event_loop::{
     cancel_timer, close_http_server, create_deferred, reply_http_request, schedule_timer,
-    settle_promise_after, spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file,
-    start_http_server, HttpDispatcher, HttpRequestId, ServerId, TimerId,
+    settle_promise_after, spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat,
+    spawn_write_file, start_http_server, HttpDispatcher, HttpRequestId, ServerId, TimerId,
 };
 use event_loop::{
     host_value_to_js, spawn_command, AsyncCommand, CompletionEvent, CompletionQueue, EventLoopState,
 };
 pub use http::{
-    bind_reuseport_listener, parse_http_request, serialize_http_response, HttpRequest, HttpResponse,
+    bind_reuseport_listener, parse_http_request, parse_http_response, serialize_http_request,
+    serialize_http_response, HttpRequest, HttpResponse,
 };
 pub use permissions::{AllowRule, PermissionDenied, Permissions};
 pub use promise::{HostValue, PromiseId, PromiseTable};

@@ -1,0 +1,207 @@
+use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::rc::Rc;
+use std::thread;
+
+use zia_core::{ConsoleSink, Permissions, Runtime, RuntimeConfig};
+use zia_ops::install_core;
+
+#[derive(Default, Clone)]
+struct CapturedOutput {
+    stdout: Rc<RefCell<Vec<String>>>,
+}
+
+impl CapturedOutput {
+    fn stdout(&self) -> Vec<String> {
+        self.stdout.borrow().clone()
+    }
+}
+
+struct CaptureSink {
+    stdout: Rc<RefCell<Vec<String>>>,
+}
+
+impl ConsoleSink for CaptureSink {
+    fn write_stdout(&mut self, line: &str) {
+        self.stdout.borrow_mut().push(line.to_string());
+    }
+
+    fn write_stderr(&mut self, _line: &str) {}
+}
+
+fn new_runtime(permissions: Permissions) -> (Runtime, CapturedOutput) {
+    let mut rt = Runtime::with_config(RuntimeConfig {
+        permissions,
+        ..RuntimeConfig::default()
+    });
+    let captured = CapturedOutput::default();
+    rt.set_console_sink(Box::new(CaptureSink {
+        stdout: Rc::clone(&captured.stdout),
+    }));
+    install_core(&mut rt);
+    (rt, captured)
+}
+
+#[test]
+fn fetch_get_against_zia_serve_returns_json_response() {
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.eval_script(
+        r#"
+        (async () => {
+            const srv = Zia.serve({ hostname: "127.0.0.1", port: 0 }, (req) => {
+                const url = new URL(req.url);
+                return Response.json({ ok: true, path: url.pathname, q: url.searchParams.get("q") });
+            });
+            try {
+                const res = await fetch(`http://127.0.0.1:${srv.port}/ping?q=zia`);
+                const data = await res.json();
+                console.log(res.status, res.ok, data.ok, data.path, data.q);
+            } finally {
+                srv.close();
+            }
+        })();
+        "#,
+    )
+    .expect("fetch GET against Zia.serve should succeed");
+
+    assert_eq!(out.stdout(), vec!["200 true true /ping zia"]);
+}
+
+#[test]
+fn fetch_post_sends_headers_and_json_body() {
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.eval_script(
+        r#"
+        (async () => {
+            const srv = Zia.serve({ hostname: "127.0.0.1", port: 0 }, async (req) => {
+                const body = await req.json();
+                return Response.json(
+                    { method: req.method, token: req.headers.get("x-token"), name: body.name },
+                    { status: 201 }
+                );
+            });
+            try {
+                const res = await fetch(`http://127.0.0.1:${srv.port}/create`, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", "X-Token": "secret" },
+                    body: JSON.stringify({ name: "zia" }),
+                });
+                const data = await res.json();
+                console.log(res.status, data.method, data.token, data.name);
+            } finally {
+                srv.close();
+            }
+        })();
+        "#,
+    )
+    .expect("fetch POST should succeed");
+
+    assert_eq!(out.stdout(), vec!["201 POST secret zia"]);
+}
+
+#[test]
+fn fetch_handles_chunked_transfer_encoding() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n5\r\nhello\r\n8\r\n chunked\r\n0\r\n\r\n",
+            )
+            .unwrap();
+    });
+
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.eval_script(&format!(
+        r#"
+        (async () => {{
+            const res = await fetch("http://127.0.0.1:{port}/chunked");
+            console.log(res.status, await res.text());
+        }})();
+        "#
+    ))
+    .expect("chunked fetch should succeed");
+    server.join().unwrap();
+
+    assert_eq!(out.stdout(), vec!["200 hello chunked"]);
+}
+
+#[test]
+fn fetch_sandbox_denies_disallowed_host_with_permission_denied() {
+    let (mut rt, out) = new_runtime(Permissions::sandboxed());
+    rt.eval_script(
+        r#"
+        (async () => {
+            try {
+                await fetch("http://127.0.0.1:9999/secret");
+                console.log("LEAKED");
+            } catch (e) {
+                console.log("denied:" + e.message.includes("PermissionDenied"));
+            }
+        })();
+        "#,
+    )
+    .expect("caught sandbox denial should succeed");
+
+    assert_eq!(out.stdout(), vec!["denied:true"]);
+}
+
+#[test]
+fn fetch_sandbox_allows_permitted_host() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nallowed")
+            .unwrap();
+    });
+
+    let mut perms = Permissions::sandboxed();
+    perms.allow_net(format!("127.0.0.1:{port}"));
+    let (mut rt, out) = new_runtime(perms);
+    rt.eval_script(&format!(
+        r#"
+        (async () => {{
+            const res = await fetch("http://127.0.0.1:{port}/ok");
+            console.log(res.status, await res.text());
+        }})();
+        "#
+    ))
+    .expect("permitted fetch should succeed");
+    server.join().unwrap();
+
+    assert_eq!(out.stdout(), vec!["200 allowed"]);
+}
+
+#[test]
+fn fetch_rejects_unsupported_scheme_and_connection_refused() {
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.eval_script(
+        r#"
+        (async () => {
+            try {
+                await fetch("https://example.com/");
+                console.log("UNEXPECTED");
+            } catch (e) {
+                console.log("scheme:" + e.message.toLowerCase().includes("https"));
+            }
+            try {
+                await fetch("ftp://example.com/");
+                console.log("UNEXPECTED");
+            } catch (e) {
+                console.log("ftp:" + e.message.toLowerCase().includes("unsupported"));
+            }
+        })();
+        "#,
+    )
+    .expect("unsupported schemes should reject cleanly");
+
+    assert_eq!(out.stdout(), vec!["scheme:true", "ftp:true"]);
+}

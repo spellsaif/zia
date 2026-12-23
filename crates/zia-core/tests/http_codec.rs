@@ -91,3 +91,40 @@ fn reuseport_listener_allows_multiple_sockets_on_same_port() {
     let second = bind_reuseport_listener(bound).expect("SO_REUSEPORT second bind should succeed");
     assert_eq!(second.local_addr().unwrap(), bound);
 }
+
+#[test]
+fn serialize_request_includes_host_content_length_and_close() {
+    let wire = String::from_utf8(zia_core::serialize_http_request(
+        "POST",
+        "/submit?a=1",
+        "127.0.0.1:8080",
+        &[("x-custom".to_string(), "yes".to_string())],
+        b"hello",
+    ))
+    .unwrap();
+    assert!(
+        wire.starts_with("POST /submit?a=1 HTTP/1.1\r\n"),
+        "got: {wire:?}"
+    );
+    assert!(wire.contains("host: 127.0.0.1:8080\r\n"), "got: {wire:?}");
+    assert!(wire.contains("x-custom: yes\r\n"), "got: {wire:?}");
+    assert!(wire.contains("content-length: 5\r\n"), "got: {wire:?}");
+    assert!(wire.contains("connection: close\r\n"), "got: {wire:?}");
+    assert!(wire.ends_with("\r\n\r\nhello"), "got: {wire:?}");
+}
+
+#[test]
+fn parse_http_response_content_length_and_chunked() {
+    let cl_raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
+    let resp = zia_core::parse_http_response(cl_raw).expect("valid Content-Length response");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.status_text, "OK");
+    assert_eq!(resp.body, b"hello");
+
+    let chunked_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let chunked = zia_core::parse_http_response(chunked_raw).expect("valid chunked response");
+    assert_eq!(chunked.status, 200);
+    assert_eq!(chunked.body, b"hello world");
+
+    assert!(zia_core::parse_http_response(b"NOTHTTP\r\n\r\n").is_err());
+}

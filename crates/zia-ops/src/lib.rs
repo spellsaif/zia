@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use zia_core::{
     bind_reuseport_listener, cancel_timer, close_http_server, create_deferred, reply_http_request,
-    schedule_timer, spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file,
-    start_http_server, ConsoleState, Ctx, HttpRequestId, HttpResponse, Permissions, Runtime,
-    ServerId, TimerId, Value,
+    schedule_timer, spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat,
+    spawn_write_file, start_http_server, ConsoleState, Ctx, HttpRequestId, HttpResponse,
+    Permissions, Runtime, ServerId, TimerId, Value,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
@@ -56,6 +56,10 @@ pub fn install_core(rt: &mut Runtime) {
         .eval_bootstrap_value(include_str!("serve.js"))
         .expect("serve.js bootstrap must execute cleanly");
     rt.set_http_dispatcher(dispatcher);
+
+    rt.define_global("__ziaFetch", 4, zia_fetch);
+    rt.eval_bootstrap(include_str!("fetch.js"))
+        .expect("fetch.js bootstrap must execute cleanly");
 }
 
 /// Phase 1 coercion: convert all JS arguments to plain Rust text before borrowing host state.
@@ -428,4 +432,95 @@ fn zia_http_fail(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
         .to_string();
     reply_http_request(ctx, request_id, HttpResponse::internal_error(message));
     Ok(Value::Undefined)
+}
+
+fn zia_fetch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    // Phase 1 (JS world): coerce URL, method, headers, and owned body bytes.
+    let raw_url = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    let parsed = url::Url::parse(&raw_url)
+        .map_err(|_| ctx.make_error("TypeError", format!("Invalid URL: {raw_url}")))?;
+
+    match parsed.scheme() {
+        "http" => {}
+        "https" => {
+            return Err(ctx.make_error(
+                "TypeError",
+                "https: URLs are not supported yet (TLS support pending)",
+            ));
+        }
+        other => {
+            return Err(ctx.make_error("TypeError", format!("Unsupported URL scheme: {other}:")));
+        }
+    }
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ctx.make_error("TypeError", format!("URL missing host: {raw_url}")))?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let host_header = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.clone(),
+    };
+    let target = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+
+    let method = ctx
+        .coerce_string(args.get(1).unwrap_or(&Value::Str("GET".into())))?
+        .to_string()
+        .to_ascii_uppercase();
+
+    let mut headers = Vec::new();
+    if let Some(header_arr) = args.get(2) {
+        let len = ctx
+            .member_get(header_arr, "length")
+            .ok()
+            .and_then(|v| ctx.coerce_number(&v).ok())
+            .unwrap_or(0.0) as usize;
+        for i in 0..len {
+            if let Ok(pair) = ctx.member_get_index(header_arr, i) {
+                if let (Ok(k), Ok(v)) = (
+                    ctx.member_get_index(&pair, 0),
+                    ctx.member_get_index(&pair, 1),
+                ) {
+                    if let (Ok(ks), Ok(vs)) = (ctx.coerce_string(&k), ctx.coerce_string(&v)) {
+                        headers.push((ks.to_string(), vs.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let body = match args.get(3) {
+        Some(v) => {
+            if let Some(bytes) = ctx.uint8array_bytes(v) {
+                bytes.into_owned()
+            } else {
+                ctx.typed_array_bytes(v).unwrap_or_default()
+            }
+        }
+        None => Vec::new(),
+    };
+
+    // Enforce sandbox permission BEFORE DNS resolution so denied hosts leak zero queries.
+    check_net_perm(ctx, &host, port)?;
+
+    let addr = format!("{host}:{port}")
+        .to_socket_addrs()
+        .map_err(|err| {
+            ctx.make_error(
+                "TypeError",
+                format!("failed to resolve {host}:{port}: {err}"),
+            )
+        })?
+        .next()
+        .ok_or_else(|| {
+            ctx.make_error("TypeError", format!("no addresses found for {host}:{port}"))
+        })?;
+
+    let (id, promise) = create_deferred(ctx)?;
+    spawn_fetch_http(ctx, id, addr, method, target, host_header, headers, body);
+    Ok(promise)
 }
