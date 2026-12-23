@@ -6,6 +6,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+url.workspace = true
 zia-core.workspace = true
 
 [lints]
