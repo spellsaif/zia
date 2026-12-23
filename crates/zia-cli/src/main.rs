@@ -220,6 +220,68 @@ fn execute_source(source: &str, flags: &CliFlags) -> ExitCode {
     }
 }
 
+fn execute_module(path: &std::path::Path, flags: &CliFlags) -> ExitCode {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = match fs::read_to_string(&canonical) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!("error: failed to read '{}': {err}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let source = match zia_ts::strip_typescript(&raw, &canonical) {
+        Ok(js) => js,
+        Err(err) => {
+            eprintln!("SyntaxError: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let config = match build_runtime_config(flags) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let resolver = zia_ts::ModuleResolver::new();
+    let entry_key = canonical.to_string_lossy().into_owned();
+    let mut rt = Runtime::with_config(config);
+    install_core(&mut rt);
+
+    let result =
+        rt.eval_module_with_loader(&source, &entry_key, move |specifier, referrer, attr| {
+            let referrer_path = std::path::Path::new(referrer);
+            let resolved = resolver.resolve(specifier, referrer_path).ok()?;
+            let key = fs::canonicalize(&resolved)
+                .unwrap_or_else(|_| resolved.clone())
+                .to_string_lossy()
+                .into_owned();
+
+            match attr {
+                Some("bytes") => {
+                    let bytes = fs::read(&resolved).ok()?;
+                    let latin1: String = bytes.into_iter().map(char::from).collect();
+                    Some((key, latin1))
+                }
+                Some("json") | Some("text") => {
+                    let text = fs::read_to_string(&resolved).ok()?;
+                    Some((key, text))
+                }
+                _ => zia_ts::load_module_source(&resolved).ok(),
+            }
+        });
+
+    match result {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = match parse_args(args) {
@@ -239,13 +301,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Command::Run { flags, file } => match fs::read_to_string(&file) {
-            Ok(source) => execute_source(&source, &flags),
-            Err(err) => {
-                eprintln!("error: failed to read '{file}': {err}");
-                ExitCode::from(1)
-            }
-        },
+        Command::Run { flags, file } => execute_module(std::path::Path::new(&file), &flags),
         Command::Eval { flags, code } => execute_source(&code, &flags),
     }
 }
