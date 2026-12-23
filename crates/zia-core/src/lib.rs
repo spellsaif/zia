@@ -13,6 +13,7 @@ pub use lumen::{Completion, Engine, ParseError};
 pub mod config;
 pub mod event_loop;
 pub mod http;
+pub mod memory;
 pub mod permissions;
 pub mod promise;
 
@@ -29,6 +30,7 @@ pub use http::{
     bind_reuseport_listener, parse_http_request, parse_http_response, serialize_http_request,
     serialize_http_response, HttpRequest, HttpResponse,
 };
+pub use memory::{MemoryBudget, MemoryGovernor, MemorySnapshot, PressureLevel};
 pub use permissions::{AllowRule, PermissionDenied, Permissions};
 pub use promise::{HostValue, PromiseId, PromiseTable};
 
@@ -174,6 +176,7 @@ impl Runtime {
             state.put(EventLoopState::default());
             state.put(PromiseTable::new(deferred_factory));
             state.put(config.permissions);
+            state.put(MemoryGovernor::default());
         }
 
         Self {
@@ -192,6 +195,34 @@ impl Runtime {
     /// Replaces the effective capability permissions policy on this runtime.
     pub fn set_permissions(&mut self, permissions: Permissions) {
         self.engine.ctx().op_state().put(permissions);
+    }
+
+    /// Replaces the memory governor budget for this runtime.
+    pub fn set_memory_budget(&mut self, budget: MemoryBudget) {
+        self.engine
+            .ctx()
+            .op_state()
+            .put(MemoryGovernor::new(budget));
+    }
+
+    /// Returns a point-in-time memory telemetry snapshot for this isolate.
+    pub fn memory_snapshot(&mut self) -> MemorySnapshot {
+        let ctx = self.engine.ctx();
+        let gov = ctx
+            .op_state()
+            .get::<MemoryGovernor>()
+            .cloned()
+            .unwrap_or_default();
+        gov.snapshot(ctx)
+    }
+
+    /// Evaluates memory pressure and runs reclamation if above the soft limit.
+    pub fn evaluate_memory_pressure(&mut self) -> MemorySnapshot {
+        let ctx = self.engine.ctx();
+        let mut gov = ctx.op_state().take::<MemoryGovernor>().unwrap_or_default();
+        let snap = gov.evaluate_and_reclaim(ctx);
+        ctx.op_state().put(gov);
+        snap
     }
 
     /// Whether the underlying `compio` I/O runtime has been lazily initialized.
@@ -424,6 +455,19 @@ impl Runtime {
                 }
             }
             CompletionEvent::SettlePromise { id, outcome } => {
+                let released_bytes = self
+                    .engine
+                    .ctx()
+                    .op_state()
+                    .get_mut::<EventLoopState>()
+                    .map(|s| s.take_promise_io_bytes(id))
+                    .unwrap_or(0);
+                if released_bytes > 0 {
+                    if let Some(gov) = self.engine.ctx().op_state().get_mut::<MemoryGovernor>() {
+                        gov.release_io_alloc(released_bytes);
+                    }
+                }
+
                 let pair = self
                     .engine
                     .ctx()

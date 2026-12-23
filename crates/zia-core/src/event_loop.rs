@@ -188,10 +188,18 @@ pub struct EventLoopState {
     timers: HashMap<TimerId, TimerEntry>,
     servers: HashMap<ServerId, HttpServerEntry>,
     pending_replies: HashMap<HttpRequestId, Rc<HttpReplySlot>>,
+    promise_io_bytes: HashMap<PromiseId, usize>,
     commands: VecDeque<AsyncCommand>,
 }
 
 impl EventLoopState {
+    pub fn track_promise_io_bytes(&mut self, id: PromiseId, bytes: usize) {
+        self.promise_io_bytes.insert(id, bytes);
+    }
+
+    pub fn take_promise_io_bytes(&mut self, id: PromiseId) -> usize {
+        self.promise_io_bytes.remove(&id).unwrap_or(0)
+    }
     pub fn schedule_timer(
         &mut self,
         callback: Value,
@@ -656,10 +664,15 @@ pub fn spawn_read_text_file(ctx: &mut Ctx, id: PromiseId, path: PathBuf) {
 
 /// Queues an async file write on `compio::fs`, transferring ownership of `data`.
 pub fn spawn_write_file(ctx: &mut Ctx, id: PromiseId, path: PathBuf, data: Vec<u8>) {
+    let bytes = data.len();
+    if let Some(gov) = ctx.op_state().get_mut::<crate::memory::MemoryGovernor>() {
+        gov.track_io_alloc(bytes);
+    }
     let state = ctx
         .op_state()
         .get_mut::<EventLoopState>()
         .expect("EventLoopState must be installed in Runtime");
+    state.track_promise_io_bytes(id, bytes);
     state.queue_command(AsyncCommand::WriteFile { id, path, data });
 }
 
