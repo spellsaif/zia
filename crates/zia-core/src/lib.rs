@@ -139,6 +139,9 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+/// Number of event-loop completions between lightweight `MemoryGovernor` checks.
+const GC_CHECK_INTERVAL: u64 = 64;
+
 /// Single-threaded JavaScript runtime owning one `lumen::Engine` isolate and a lazily
 /// initialized thread-local `compio` I/O loop.
 pub struct Runtime {
@@ -146,6 +149,7 @@ pub struct Runtime {
     tier: Tier,
     io_runtime: Option<compio::runtime::Runtime>,
     completions: Rc<CompletionQueue>,
+    completions_since_gc: u64,
 }
 
 impl Default for Runtime {
@@ -187,6 +191,7 @@ impl Runtime {
             tier: config.tier,
             io_runtime: None,
             completions: Rc::new(CompletionQueue::default()),
+            completions_since_gc: 0,
         }
     }
 
@@ -423,6 +428,11 @@ impl Runtime {
 
             self.dispatch_completion(event)?;
             self.drain_microtasks_and_check_rejections()?;
+            self.completions_since_gc += 1;
+            if self.completions_since_gc >= GC_CHECK_INTERVAL {
+                self.completions_since_gc = 0;
+                self.evaluate_memory_pressure();
+            }
         }
 
         Ok(())
