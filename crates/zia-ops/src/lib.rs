@@ -4,18 +4,21 @@
 
 #![forbid(unsafe_code)]
 
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use zia_core::{
-    cancel_timer, create_deferred, schedule_timer, spawn_read_file, spawn_read_text_file,
-    spawn_stat, spawn_write_file, ConsoleState, Ctx, Permissions, Runtime, TimerId, Value,
+    bind_reuseport_listener, cancel_timer, close_http_server, create_deferred, reply_http_request,
+    schedule_timer, spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file,
+    start_http_server, ConsoleState, Ctx, HttpRequestId, HttpResponse, Permissions, Runtime,
+    ServerId, TimerId, Value,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
 const MAX_TIMER_DELAY_MS: f64 = u32::MAX as f64;
 
-/// Installs Phase 1–2 core globals (`console.*`, `queueMicrotask`, timers, and `Zia.*` fs ops).
+/// Installs Phase 1–3 core globals (`console.*`, timers, `Zia.*`, Web HTTP, `Zia.serve`).
 pub fn install_core(rt: &mut Runtime) {
     rt.define_namespace(
         "console",
@@ -44,6 +47,15 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaUtf8Decode", 1, zia_utf8_decode);
     rt.eval_bootstrap(include_str!("web_http.js"))
         .expect("web_http.js bootstrap must execute cleanly");
+
+    rt.define_global("__ziaHttpStart", 3, zia_http_start);
+    rt.define_global("__ziaHttpClose", 1, zia_http_close);
+    rt.define_global("__ziaHttpReply", 5, zia_http_reply);
+    rt.define_global("__ziaHttpFail", 2, zia_http_fail);
+    let dispatcher = rt
+        .eval_bootstrap_value(include_str!("serve.js"))
+        .expect("serve.js bootstrap must execute cleanly");
+    rt.set_http_dispatcher(dispatcher);
 }
 
 /// Phase 1 coercion: convert all JS arguments to plain Rust text before borrowing host state.
@@ -294,4 +306,126 @@ fn zia_utf8_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
     };
     let decoded = String::from_utf8_lossy(&bytes).into_owned();
     Ok(Value::Str(decoded.into()))
+}
+
+fn check_net_perm(ctx: &mut Ctx, host: &str, port: u16) -> Result<(), Value> {
+    let host_port = format!("{host}:{port}");
+    let result = ctx
+        .op_state()
+        .get::<Permissions>()
+        .map(|perms| {
+            perms
+                .check_net(&host_port)
+                .or_else(|_| perms.check_net(host))
+        })
+        .unwrap_or(Ok(()));
+    result.map_err(|denied| ctx.make_error("Error", denied.to_string()))
+}
+
+fn zia_http_start(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let hostname = ctx
+        .coerce_string(args.first().unwrap_or(&Value::Str("127.0.0.1".into())))?
+        .to_string();
+    let port_num = ctx.coerce_number(args.get(1).unwrap_or(&Value::Num(8000.0)))?;
+    let port = port_num as u16;
+    let handler = args.get(2).cloned().unwrap_or(Value::Undefined);
+    if !handler.is_callable() {
+        return Err(ctx.make_error("TypeError", "Zia.serve requires a handler function"));
+    }
+
+    check_net_perm(ctx, &hostname, port)?;
+
+    let addr = format!("{hostname}:{port}")
+        .to_socket_addrs()
+        .map_err(|err| ctx.make_error("Error", format!("invalid bind address: {err}")))?
+        .next()
+        .ok_or_else(|| ctx.make_error("Error", format!("could not resolve {hostname}:{port}")))?;
+
+    let listener = bind_reuseport_listener(addr)
+        .map_err(|err| ctx.make_error("Error", format!("failed to bind {addr}: {err}")))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|err| ctx.make_error("Error", format!("failed to read local address: {err}")))?;
+    let base_url = format!("http://{hostname}:{}", bound.port());
+    let server_id = start_http_server(ctx, base_url, handler, listener);
+
+    let info = Value::Obj(ctx.new_object());
+    ctx.member_set(&info, "id", Value::Num(server_id as f64))?;
+    ctx.member_set(&info, "hostname", Value::Str(hostname.into()))?;
+    ctx.member_set(&info, "port", Value::Num(bound.port() as f64))?;
+    Ok(info)
+}
+
+fn zia_http_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(raw) = args.first() {
+        let num = ctx.coerce_number(raw)?;
+        if num.is_finite() && num >= 1.0 && num <= (u64::MAX as f64) {
+            close_http_server(ctx, num as ServerId);
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn zia_http_reply(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let request_id = ctx.coerce_number(args.first().unwrap_or(&Value::Num(0.0)))? as HttpRequestId;
+    let status = ctx.coerce_number(args.get(1).unwrap_or(&Value::Num(200.0)))? as u16;
+    let status_text = ctx
+        .coerce_string(args.get(2).unwrap_or(&Value::Str("".into())))?
+        .to_string();
+
+    let mut headers = Vec::new();
+    if let Some(header_arr) = args.get(3) {
+        let len = ctx
+            .member_get(header_arr, "length")
+            .ok()
+            .and_then(|v| ctx.coerce_number(&v).ok())
+            .unwrap_or(0.0) as usize;
+        for i in 0..len {
+            if let Ok(pair) = ctx.member_get_index(header_arr, i) {
+                if let (Ok(k), Ok(v)) = (
+                    ctx.member_get_index(&pair, 0),
+                    ctx.member_get_index(&pair, 1),
+                ) {
+                    if let (Ok(ks), Ok(vs)) = (ctx.coerce_string(&k), ctx.coerce_string(&v)) {
+                        headers.push((ks.to_string(), vs.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let body = match args.get(4) {
+        Some(v) => {
+            if let Some(bytes) = ctx.uint8array_bytes(v) {
+                bytes.into_owned()
+            } else {
+                ctx.typed_array_bytes(v).unwrap_or_default()
+            }
+        }
+        None => Vec::new(),
+    };
+
+    reply_http_request(
+        ctx,
+        request_id,
+        HttpResponse {
+            status,
+            status_text,
+            headers,
+            body,
+        },
+    );
+    Ok(Value::Undefined)
+}
+
+fn zia_http_fail(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let request_id = ctx.coerce_number(args.first().unwrap_or(&Value::Num(0.0)))? as HttpRequestId;
+    let message = ctx
+        .coerce_string(
+            args.get(1)
+                .unwrap_or(&Value::Str("Internal Server Error".into())),
+        )?
+        .to_string();
+    reply_http_request(ctx, request_id, HttpResponse::internal_error(message));
+    Ok(Value::Undefined)
 }
