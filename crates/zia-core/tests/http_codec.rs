@@ -1,8 +1,4 @@
-use std::net::SocketAddr;
-
-use zia_core::{
-    bind_reuseport_listener, parse_http_request, serialize_http_response, HttpResponse,
-};
+use zia_core::{parse_http_request, serialize_http_response, HttpResponse};
 
 #[test]
 fn parse_simple_get_request() {
@@ -86,6 +82,9 @@ fn serialize_response_includes_content_length_and_connection() {
 #[cfg(unix)]
 #[test]
 fn reuseport_listener_allows_multiple_sockets_on_same_port() {
+    use std::net::SocketAddr;
+    use zia_core::bind_reuseport_listener;
+
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let first = bind_reuseport_listener(addr).expect("first bind should succeed");
     let bound = first.local_addr().unwrap();
