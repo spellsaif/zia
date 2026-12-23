@@ -231,6 +231,42 @@ impl Runtime {
         Ok(format_value_lossy(self.engine.ctx(), &value))
     }
 
+    /// Evaluates an ES module with a host module loader (supporting `import` / `export`,
+    /// dynamic `import()`, and import attributes), then drains microtasks and drives `compio`.
+    pub fn eval_module_with_loader(
+        &mut self,
+        source: &str,
+        key: &str,
+        loader: impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> + 'static,
+    ) -> Result<String, RuntimeError> {
+        let completion = match self.engine.eval_module_attrs(source, key, loader) {
+            Ok(completion) => completion,
+            Err(parse_err) => {
+                return Err(RuntimeError::Parse {
+                    line: parse_err.line,
+                    message: parse_err.message,
+                });
+            }
+        };
+
+        if let Completion::Throw { name, message } = completion {
+            if name == "SyntaxError" {
+                return Err(RuntimeError::Parse { line: 0, message });
+            }
+            let formatted = if name.is_empty() {
+                message
+            } else {
+                format!("{name}: {message}")
+            };
+            return Err(RuntimeError::Thrown { message: formatted });
+        }
+
+        self.drain_microtasks_and_check_rejections()?;
+        self.drive_event_loop()?;
+
+        Ok(String::new())
+    }
+
     fn drain_microtasks_and_check_rejections(&mut self) -> Result<(), RuntimeError> {
         self.engine.run_microtasks();
         let rejections = self.engine.take_unhandled_rejections();
