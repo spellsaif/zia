@@ -208,6 +208,20 @@ impl Runtime {
         self.engine.define_namespace(name, ops);
     }
 
+    /// Evaluates internal runtime bootstrap JavaScript without draining the event loop.
+    pub fn eval_bootstrap(&mut self, source: &str) -> Result<(), RuntimeError> {
+        match self.engine.eval_value(source) {
+            Err(parse_err) => Err(RuntimeError::Parse {
+                line: parse_err.line,
+                message: parse_err.message,
+            }),
+            Ok(Err(thrown)) => Err(RuntimeError::Thrown {
+                message: format_value_lossy(self.engine.ctx(), &thrown),
+            }),
+            Ok(Ok(_)) => Ok(()),
+        }
+    }
+
     /// Evaluates a JavaScript source string, drains microtasks, and drives the `compio`
     /// event loop until all live timers and pending host promises settle.
     pub fn eval_script(&mut self, source: &str) -> Result<String, RuntimeError> {

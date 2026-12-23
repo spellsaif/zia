@@ -39,6 +39,11 @@ pub fn install_core(rt: &mut Runtime) {
             ("stat", 1, zia_stat),
         ],
     );
+    rt.define_global("__ziaUrlParse", 2, zia_url_parse);
+    rt.define_global("__ziaUtf8Encode", 1, zia_utf8_encode);
+    rt.define_global("__ziaUtf8Decode", 1, zia_utf8_decode);
+    rt.eval_bootstrap(include_str!("web_http.js"))
+        .expect("web_http.js bootstrap must execute cleanly");
 }
 
 /// Phase 1 coercion: convert all JS arguments to plain Rust text before borrowing host state.
@@ -218,4 +223,75 @@ fn zia_stat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
     let (id, promise) = create_deferred(ctx)?;
     spawn_stat(ctx, id, path);
     Ok(promise)
+}
+
+fn zia_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let input = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    let parsed = match args.get(1) {
+        Some(base_val) => {
+            let base_str = ctx.coerce_string(base_val)?;
+            let base = url::Url::parse(&base_str).map_err(|_| {
+                ctx.make_error("TypeError", format!("Invalid base URL: {base_str}"))
+            })?;
+            base.join(&input)
+                .map_err(|_| ctx.make_error("TypeError", format!("Invalid URL: {input}")))?
+        }
+        None => url::Url::parse(&input)
+            .map_err(|_| ctx.make_error("TypeError", format!("Invalid URL: {input}")))?,
+    };
+
+    let host = match parsed.port() {
+        Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or("")),
+        None => parsed.host_str().unwrap_or("").to_string(),
+    };
+    let port = parsed.port().map(|p| p.to_string()).unwrap_or_default();
+    let search = parsed
+        .query()
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let hash = parsed
+        .fragment()
+        .filter(|f| !f.is_empty())
+        .map(|f| format!("#{f}"))
+        .unwrap_or_default();
+    let origin = parsed.origin().ascii_serialization();
+
+    let obj = Value::Obj(ctx.new_object());
+    for (k, v) in [
+        ("href", parsed.as_str().to_string()),
+        ("origin", origin),
+        ("protocol", format!("{}:", parsed.scheme())),
+        ("username", parsed.username().to_string()),
+        ("password", parsed.password().unwrap_or("").to_string()),
+        ("host", host),
+        ("hostname", parsed.host_str().unwrap_or("").to_string()),
+        ("port", port),
+        ("pathname", parsed.path().to_string()),
+        ("search", search),
+        ("hash", hash),
+    ] {
+        ctx.member_set(&obj, k, Value::Str(v.into()))?;
+    }
+    Ok(obj)
+}
+
+fn zia_utf8_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let text = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    ctx.make_uint8array(text.as_bytes())
+}
+
+fn zia_utf8_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(raw) = args.first() else {
+        return Ok(Value::Str("".into()));
+    };
+    let bytes = if let Some(b) = ctx.uint8array_bytes(raw) {
+        b.into_owned()
+    } else if let Some(b) = ctx.typed_array_bytes(raw) {
+        b
+    } else {
+        return Err(ctx.make_error("TypeError", "TextDecoder.decode requires a TypedArray"));
+    };
+    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(Value::Str(decoded.into()))
 }
