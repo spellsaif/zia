@@ -1,6 +1,8 @@
-# Zia v0.1 Release Benchmarks
+# Zia v0.1 Alpha Benchmarks
 
-Measurements taken on Linux (4 CPU cores, release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, lean default features — `intl`/`temporal` off) using `python3 scripts/bench_keepalive.py` (`wrk 4.1.0`, `-t2 -c64 -d5s --latency`) comparing Zia (`Tier::Bytecode`) against Node.js `v22.23.5` and Bun `1.2.14`.
+> **Alpha benchmark disclaimer — take these numbers with a grain of salt.** Zia is still an alpha runtime with a much narrower implementation scope than Bun and Node.js. Its lean default build omits optional Intl and Temporal features and does not yet carry the same breadth of APIs, compatibility layers, ecosystem integrations or tooling. These project-run microbenchmarks are limited to the documented test setup; they are not feature-equivalent comparisons, independent validation or a predictor of real-world performance. The numbers may change as Zia matures. Bun leads in several four-worker scenarios, and both Bun and Node.js lead Zia in the measured four-worker URL + Headers and POST JSON echo workloads.
+
+Measurements taken on Linux (4 CPU cores, release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, lean default features — `intl`/`temporal` off) using `python3 scripts/bench_keepalive.py` (`wrk 4.1.0`, `-t2 -c64 -d5s --latency`) comparing Zia (bytecode for the startup/RSS measurements and earlier HTTP runs; auto-JIT for the unrestricted Run D HTTP tests) against Node.js `v22.23.5` and Bun `1.2.14`.
 
 ## Cold Start, Peak RSS & Binary Size
 
@@ -68,7 +70,7 @@ Measurements taken on Linux (4 CPU cores, release profile: `opt-level = 3`, `lto
 - Enables `lumen::fastalloc::trim()` invoked by `lumen`'s cycle collector after large sweeps (`garbage >= 50_000`).
 - Trade-off: `+0.36 MB` stripped binary size (`14.64 MB` → `15.00 MB`) and `+0.12 MB` peak RSS (`12.00 MB` → `12.12 MB`), with zero `unsafe` code added to `zia-cli`.
 
-> **Note:** Zia achieves these numbers in pure bytecode interpreter mode (`Tier::Bytecode`), without enabling `--jit`.
+> **Note:** The startup/RSS results and earlier HTTP runs used bytecode; Run D used auto-JIT for unrestricted `zia serve`.
 
 ## Historical Smoke Baseline (`scripts/bench.py`, `Connection: close`)
 

@@ -19,3 +19,11 @@
 [data-scene][role="button"]:focus-visible{outline:2px solid #a44819;outline-offset:4px;border-radius:8px}
 @media(max-width:1050px){.hero-art{min-height:365px}.hero-art img{max-width:400px}}
 @media(max-width:760px){.hero-art{min-height:275px;max-height:none}.hero-art img{width:min(82%,330px);max-width:100%;margin:0}.hero{gap:8px}}
+/* Benchmark context is visible before the measurements, not tucked into a footnote. */
+.benchmark-context{border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:20px 0 22px;margin-bottom:30px;max-width:100%;display:grid;grid-template-columns:minmax(180px,.36fr) minmax(0,1fr);gap:28px;align-items:start}
+.benchmark-context strong{font-size:18px;line-height:1.35;color:var(--ink)}
+.benchmark-context p{font-size:15px;line-height:1.65;color:var(--muted)}
+.performance-table{row-gap:18px}
+.benchmark:nth-child(n+4){border-top:1px solid var(--line);padding-top:25px}
+.benchmark:nth-child(3n+1){border-left:0;padding-left:0}
+@media(max-width:760px){.benchmark-context{grid-template-columns:1fr;gap:9px;padding-top:15px;margin-bottom:20px}.benchmark:nth-child(n+4){padding-top:20px}.benchmark:nth-child(3n+1){border-left:0;padding-left:0}}
