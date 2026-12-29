@@ -8,8 +8,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use zia_core::{Permissions, Runtime, RuntimeConfig, Tier, ZiaConfig};
+use zia_core::{Permissions, Runtime, RuntimeConfig, SharedKv, Tier, WorkerInfo, ZiaConfig};
 use zia_ops::install_core;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -216,7 +217,11 @@ fn build_runtime_config(flags: &CliFlags) -> Result<RuntimeConfig, String> {
         Permissions::unrestricted()
     };
 
-    Ok(RuntimeConfig { tier, permissions })
+    Ok(RuntimeConfig {
+        tier,
+        permissions,
+        ..RuntimeConfig::default()
+    })
 }
 
 fn execute_source(source: &str, flags: &CliFlags) -> ExitCode {
@@ -239,58 +244,68 @@ fn execute_source(source: &str, flags: &CliFlags) -> ExitCode {
     }
 }
 
-fn execute_module(path: &std::path::Path, flags: &CliFlags) -> ExitCode {
+struct PreparedModule {
+    entry_key: Arc<str>,
+    source: Arc<str>,
+    base_config: RuntimeConfig,
+}
+
+fn prepare_module(path: &std::path::Path, flags: &CliFlags) -> Result<PreparedModule, ExitCode> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = match fs::read_to_string(&canonical) {
         Ok(source) => source,
         Err(err) => {
             eprintln!("error: failed to read '{}': {err}", path.display());
-            return ExitCode::from(1);
+            return Err(ExitCode::from(1));
         }
     };
     let source = match zia_ts::strip_typescript(&raw, &canonical) {
         Ok(js) => js,
         Err(err) => {
             eprintln!("SyntaxError: {err}");
-            return ExitCode::from(1);
+            return Err(ExitCode::from(1));
         }
     };
-
-    let config = match build_runtime_config(flags) {
+    let base_config = match build_runtime_config(flags) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("error: {err}");
-            return ExitCode::from(1);
+            return Err(ExitCode::from(1));
         }
     };
+    Ok(PreparedModule {
+        entry_key: Arc::from(canonical.to_string_lossy().into_owned()),
+        source: Arc::from(source),
+        base_config,
+    })
+}
 
+fn run_prepared_module(source: &str, entry_key: &str, config: RuntimeConfig) -> ExitCode {
     let resolver = zia_ts::ModuleResolver::new();
-    let entry_key = canonical.to_string_lossy().into_owned();
     let mut rt = Runtime::with_config(config);
     install_core(&mut rt);
 
-    let result =
-        rt.eval_module_with_loader(&source, &entry_key, move |specifier, referrer, attr| {
-            let referrer_path = std::path::Path::new(referrer);
-            let resolved = resolver.resolve(specifier, referrer_path).ok()?;
-            let key = fs::canonicalize(&resolved)
-                .unwrap_or_else(|_| resolved.clone())
-                .to_string_lossy()
-                .into_owned();
+    let result = rt.eval_module_with_loader(source, entry_key, move |specifier, referrer, attr| {
+        let referrer_path = std::path::Path::new(referrer);
+        let resolved = resolver.resolve(specifier, referrer_path).ok()?;
+        let key = fs::canonicalize(&resolved)
+            .unwrap_or_else(|_| resolved.clone())
+            .to_string_lossy()
+            .into_owned();
 
-            match attr {
-                Some("bytes") => {
-                    let bytes = fs::read(&resolved).ok()?;
-                    let latin1: String = bytes.into_iter().map(char::from).collect();
-                    Some((key, latin1))
-                }
-                Some("json") | Some("text") => {
-                    let text = fs::read_to_string(&resolved).ok()?;
-                    Some((key, text))
-                }
-                _ => zia_ts::load_module_source(&resolved).ok(),
+        match attr {
+            Some("bytes") => {
+                let bytes = fs::read(&resolved).ok()?;
+                let latin1: String = bytes.into_iter().map(char::from).collect();
+                Some((key, latin1))
             }
-        });
+            Some("json") | Some("text") => {
+                let text = fs::read_to_string(&resolved).ok()?;
+                Some((key, text))
+            }
+            _ => zia_ts::load_module_source(&resolved).ok(),
+        }
+    });
 
     match result {
         Ok(_) => ExitCode::SUCCESS,
@@ -301,22 +316,86 @@ fn execute_module(path: &std::path::Path, flags: &CliFlags) -> ExitCode {
     }
 }
 
+fn execute_module(path: &std::path::Path, flags: &CliFlags) -> ExitCode {
+    let prepared = match prepare_module(path, flags) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    run_prepared_module(&prepared.source, &prepared.entry_key, prepared.base_config)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_v2_cpu_limit() -> Option<usize> {
+    let content = fs::read_to_string("/sys/fs/cgroup/cpu.max").ok()?;
+    let mut parts = content.split_whitespace();
+    let quota_str = parts.next()?;
+    if quota_str == "max" {
+        return None;
+    }
+    let quota: u64 = quota_str.parse().ok()?;
+    let period: u64 = parts.next()?.parse().ok()?;
+    if period == 0 {
+        return None;
+    }
+    Some(quota.div_ceil(period).max(1) as usize)
+}
+
+fn default_worker_count() -> usize {
+    #[cfg(windows)]
+    {
+        // Windows lacks kernel SO_REUSEPORT load-balancing; default to 1 worker.
+        1
+    }
+    #[cfg(not(windows))]
+    {
+        let host = std::thread::available_parallelism().map_or(1, usize::from);
+        #[cfg(target_os = "linux")]
+        if let Some(limit) = cgroup_v2_cpu_limit() {
+            return host.min(limit).max(1);
+        }
+        host
+    }
+}
+
 fn execute_serve(file: String, flags: CliFlags) -> ExitCode {
-    let workers = flags
-        .workers
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let workers = flags.workers.unwrap_or_else(default_worker_count);
+
+    #[cfg(windows)]
+    if workers > 1 {
+        eprintln!(
+            "warning: Windows does not support kernel SO_REUSEPORT load-balancing; consider --workers=1"
+        );
+    }
+
+    // Read, strip TypeScript, and validate config once before spawning any worker threads.
+    let prepared = match prepare_module(std::path::Path::new(&file), &flags) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+
+    let shared_kv = SharedKv::new();
 
     if workers == 1 {
-        return execute_module(std::path::Path::new(&file), &flags);
+        let mut cfg = prepared.base_config;
+        cfg.worker = WorkerInfo { id: 0, count: 1 };
+        cfg.kv = shared_kv;
+        return run_prepared_module(&prepared.source, &prepared.entry_key, cfg);
     }
 
     let mut handles = Vec::with_capacity(workers);
     for idx in 0..workers {
-        let worker_file = file.clone();
-        let worker_flags = flags.clone();
+        let source = Arc::clone(&prepared.source);
+        let entry_key = Arc::clone(&prepared.entry_key);
+        let mut cfg = prepared.base_config.clone();
+        cfg.worker = WorkerInfo {
+            id: idx,
+            count: workers,
+        };
+        cfg.kv = shared_kv.clone();
+
         let handle = std::thread::Builder::new()
             .name(format!("zia-worker-{idx}"))
-            .spawn(move || execute_module(std::path::Path::new(&worker_file), &worker_flags));
+            .spawn(move || run_prepared_module(&source, &entry_key, cfg));
         match handle {
             Ok(h) => handles.push(h),
             Err(err) => {

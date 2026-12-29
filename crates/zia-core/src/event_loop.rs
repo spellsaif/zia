@@ -186,6 +186,11 @@ impl CompletionQueue {
     }
 }
 
+struct PendingHttpRequest {
+    slot: Rc<HttpReplySlot>,
+    headers: Option<Vec<(String, String)>>,
+}
+
 /// Thread-local timer registry, HTTP servers, and pending `compio` commands stored in `OpState`.
 #[derive(Default)]
 pub struct EventLoopState {
@@ -194,7 +199,7 @@ pub struct EventLoopState {
     next_request_id: HttpRequestId,
     timers: HashMap<TimerId, TimerEntry>,
     servers: HashMap<ServerId, HttpServerEntry>,
-    pending_replies: HashMap<HttpRequestId, Rc<HttpReplySlot>>,
+    pending_replies: HashMap<HttpRequestId, PendingHttpRequest>,
     promise_io_bytes: HashMap<PromiseId, usize>,
     tls_client_config: Option<Arc<rustls::ClientConfig>>,
     commands: VecDeque<AsyncCommand>,
@@ -289,15 +294,34 @@ impl EventLoopState {
             .map(|e| (e.base_url.clone(), e.handler.clone()))
     }
 
-    pub fn insert_http_reply(&mut self, slot: Rc<HttpReplySlot>) -> HttpRequestId {
+    pub fn insert_http_reply(
+        &mut self,
+        slot: Rc<HttpReplySlot>,
+        headers: Vec<(String, String)>,
+    ) -> HttpRequestId {
         self.next_request_id += 1;
         let id = self.next_request_id;
-        self.pending_replies.insert(id, slot);
+        let headers = if headers.is_empty() {
+            None
+        } else {
+            Some(headers)
+        };
+        self.pending_replies
+            .insert(id, PendingHttpRequest { slot, headers });
         id
     }
 
     pub fn take_http_reply(&mut self, id: HttpRequestId) -> Option<Rc<HttpReplySlot>> {
-        self.pending_replies.remove(&id)
+        self.pending_replies.remove(&id).map(|p| p.slot)
+    }
+
+    pub fn take_http_request_headers(
+        &mut self,
+        id: HttpRequestId,
+    ) -> Option<Vec<(String, String)>> {
+        self.pending_replies
+            .get_mut(&id)
+            .and_then(|p| p.headers.take())
     }
 
     pub fn queue_command(&mut self, cmd: AsyncCommand) {
@@ -710,6 +734,16 @@ pub fn reply_http_request(ctx: &mut Ctx, request_id: HttpRequestId, response: Ht
     if let Some(slot) = slot {
         slot.send(response);
     }
+}
+
+/// Takes the parsed incoming headers for a pending HTTP request on first JS access.
+pub fn take_http_request_headers(
+    ctx: &mut Ctx,
+    request_id: HttpRequestId,
+) -> Option<Vec<(String, String)>> {
+    ctx.op_state()
+        .get_mut::<EventLoopState>()
+        .and_then(|s| s.take_http_request_headers(request_id))
 }
 
 /// Creates a new deferred JS `Promise` registered in the runtime's [`PromiseTable`].

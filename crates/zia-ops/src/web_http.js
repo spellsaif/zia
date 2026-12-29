@@ -2,10 +2,12 @@
   const urlParse = globalThis.__ziaUrlParse;
   const utf8Encode = globalThis.__ziaUtf8Encode;
   const utf8Decode = globalThis.__ziaUtf8Decode;
+  const httpRequestHeaders = globalThis.__ziaHttpRequestHeaders;
 
   delete globalThis.__ziaUrlParse;
   delete globalThis.__ziaUtf8Encode;
   delete globalThis.__ziaUtf8Decode;
+  delete globalThis.__ziaHttpRequestHeaders;
 
   class TextEncoder {
     constructor() {
@@ -213,9 +215,13 @@
   class Headers {
     constructor(init) {
       this._map = new Map();
+      this._setCookies = null;
       if (init instanceof Headers) {
         for (const [k, v] of init._map.entries()) {
           this._map.set(k, v);
+        }
+        if (init._setCookies !== null && init._setCookies.length > 0) {
+          this._setCookies = init._setCookies.slice();
         }
       } else if (Array.isArray(init)) {
         for (const pair of init) {
@@ -234,6 +240,14 @@
     append(name, value) {
       const key = String(name).toLowerCase();
       const val = String(value);
+      if (key === "set-cookie") {
+        if (this._setCookies === null) {
+          this._setCookies = [val];
+        } else {
+          this._setCookies.push(val);
+        }
+        return;
+      }
       if (this._map.has(key)) {
         this._map.set(key, `${this._map.get(key)}, ${val}`);
       } else {
@@ -242,37 +256,96 @@
     }
 
     delete(name) {
-      this._map.delete(String(name).toLowerCase());
+      const key = String(name).toLowerCase();
+      if (key === "set-cookie") {
+        this._setCookies = null;
+        return;
+      }
+      this._map.delete(key);
     }
 
     get(name) {
       const key = String(name).toLowerCase();
+      if (key === "set-cookie") {
+        return this._setCookies !== null && this._setCookies.length > 0
+          ? this._setCookies.join(", ")
+          : null;
+      }
       return this._map.has(key) ? this._map.get(key) : null;
     }
 
+    getSetCookie() {
+      return this._setCookies !== null ? this._setCookies.slice() : [];
+    }
+
     has(name) {
-      return this._map.has(String(name).toLowerCase());
+      const key = String(name).toLowerCase();
+      if (key === "set-cookie") {
+        return this._setCookies !== null && this._setCookies.length > 0;
+      }
+      return this._map.has(key);
     }
 
     set(name, value) {
-      this._map.set(String(name).toLowerCase(), String(value));
+      const key = String(name).toLowerCase();
+      const val = String(value);
+      if (key === "set-cookie") {
+        this._setCookies = [val];
+        return;
+      }
+      this._map.set(key, val);
     }
 
     entries() {
-      return this._map.entries();
+      if (this._setCookies === null || this._setCookies.length === 0) {
+        return this._map.entries();
+      }
+      const out = [];
+      for (const pair of this._map.entries()) {
+        out.push(pair);
+      }
+      for (let i = 0; i < this._setCookies.length; i++) {
+        out.push(["set-cookie", this._setCookies[i]]);
+      }
+      return out[Symbol.iterator]();
     }
 
     keys() {
-      return this._map.keys();
+      if (this._setCookies === null || this._setCookies.length === 0) {
+        return this._map.keys();
+      }
+      const out = [];
+      for (const k of this._map.keys()) {
+        out.push(k);
+      }
+      for (let i = 0; i < this._setCookies.length; i++) {
+        out.push("set-cookie");
+      }
+      return out[Symbol.iterator]();
     }
 
     values() {
-      return this._map.values();
+      if (this._setCookies === null || this._setCookies.length === 0) {
+        return this._map.values();
+      }
+      const out = [];
+      for (const v of this._map.values()) {
+        out.push(v);
+      }
+      for (let i = 0; i < this._setCookies.length; i++) {
+        out.push(this._setCookies[i]);
+      }
+      return out[Symbol.iterator]();
     }
 
     forEach(callback, thisArg) {
       for (const [k, v] of this._map.entries()) {
         callback.call(thisArg, v, k, this);
+      }
+      if (this._setCookies !== null) {
+        for (let i = 0; i < this._setCookies.length; i++) {
+          callback.call(thisArg, this._setCookies[i], "set-cookie", this);
+        }
       }
     }
 
@@ -281,9 +354,51 @@
     }
   }
 
+  const EMPTY_BYTES = new Uint8Array(0);
+
+  function appendFlatHeader(flat, name, value) {
+    const key = String(name).toLowerCase();
+    const val = String(value);
+    if (key !== "set-cookie") {
+      for (let i = 0; i < flat.length; i += 2) {
+        if (flat[i] === key) {
+          flat[i + 1] = `${flat[i + 1]}, ${val}`;
+          return;
+        }
+      }
+    }
+    flat.push(key, val);
+  }
+
+  function snapshotHeadersFlat(init) {
+    if (Array.isArray(init)) {
+      if (init.length === 0) return null;
+      const flat = [];
+      for (let i = 0; i < init.length; i++) {
+        const pair = init[i];
+        if (!Array.isArray(pair) || pair.length !== 2) {
+          throw new TypeError("Headers sequence entry must have 2 elements");
+        }
+        appendFlatHeader(flat, pair[0], pair[1]);
+      }
+      return flat.length > 0 ? flat : null;
+    }
+    if (typeof init === "object") {
+      const keys = Object.keys(init);
+      if (keys.length === 0) return null;
+      const flat = [];
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        appendFlatHeader(flat, k, init[k]);
+      }
+      return flat.length > 0 ? flat : null;
+    }
+    return null;
+  }
+
   function bodyToBytes(body) {
     if (body === undefined || body === null) {
-      return new Uint8Array(0);
+      return EMPTY_BYTES;
     }
     if (body instanceof Uint8Array) {
       return new Uint8Array(body);
@@ -295,23 +410,79 @@
   }
 
   class Response {
-    constructor(body = null, init = {}) {
-      const status = init.status === undefined ? 200 : Number(init.status);
-      if (!Number.isInteger(status) || status < 200 || status > 599) {
-        throw new RangeError(`Invalid HTTP status code: ${status}`);
+    constructor(body = null, init) {
+      let status = 200;
+      let statusText = "";
+      let rawHeaders = undefined;
+      if (init !== undefined && init !== null) {
+        if (init.status !== undefined) {
+          status = Number(init.status);
+          if (!Number.isInteger(status) || status < 200 || status > 599) {
+            throw new RangeError(`Invalid HTTP status code: ${status}`);
+          }
+        }
+        if (init.statusText !== undefined) {
+          statusText = String(init.statusText);
+        }
+        rawHeaders = init.headers;
       }
       this.status = status;
-      this.statusText = init.statusText === undefined ? "" : String(init.statusText);
+      this.statusText = statusText;
       this.ok = status >= 200 && status <= 299;
-      this.headers = new Headers(init.headers);
-      this._hasBody = body !== undefined && body !== null;
-      this._bytes = bodyToBytes(body);
+      if (rawHeaders === undefined || rawHeaders === null) {
+        this._headers = null;
+        this._flatHeaders = null;
+      } else if (rawHeaders instanceof Headers) {
+        this._headers = new Headers(rawHeaders);
+        this._flatHeaders = null;
+      } else {
+        this._headers = null;
+        this._flatHeaders = snapshotHeadersFlat(rawHeaders);
+      }
+      if (body === undefined || body === null) {
+        this._hasBody = false;
+        this._strBody = null;
+        this._bytes = EMPTY_BYTES;
+      } else if (typeof body === "string") {
+        this._hasBody = true;
+        this._strBody = body;
+        this._bytes = null;
+      } else {
+        this._hasBody = true;
+        this._strBody = null;
+        this._bytes = bodyToBytes(body);
+      }
       this.bodyUsed = false;
+    }
+
+    get headers() {
+      if (this._headers === null) {
+        const h = new Headers();
+        const flat = this._flatHeaders;
+        if (flat !== null) {
+          for (let i = 0; i < flat.length; i += 2) {
+            h.append(flat[i], flat[i + 1]);
+          }
+          this._flatHeaders = null;
+        }
+        this._headers = h;
+      }
+      return this._headers;
+    }
+
+    _ensureBytes() {
+      if (this._bytes === null) {
+        this._bytes = this._strBody !== null ? utf8Encode(this._strBody) : EMPTY_BYTES;
+      }
+      return this._bytes;
     }
 
     async text() {
       this.bodyUsed = true;
-      return utf8Decode(this._bytes);
+      if (this._strBody !== null) {
+        return this._strBody;
+      }
+      return utf8Decode(this._ensureBytes());
     }
 
     async json() {
@@ -321,7 +492,7 @@
 
     async bytes() {
       this.bodyUsed = true;
-      return new Uint8Array(this._bytes);
+      return new Uint8Array(this._ensureBytes());
     }
 
     async arrayBuffer() {
@@ -330,12 +501,16 @@
     }
 
     clone() {
-      const copy = new Response(this._hasBody ? new Uint8Array(this._bytes) : null, {
+      const bodyCopy = !this._hasBody
+        ? null
+        : this._strBody !== null
+        ? this._strBody
+        : new Uint8Array(this._ensureBytes());
+      return new Response(bodyCopy, {
         status: this.status,
         statusText: this.statusText,
         headers: this.headers,
       });
-      return copy;
     }
 
     static json(data, init = {}) {
@@ -363,7 +538,25 @@
   }
 
   class Request {
-    constructor(input, init = {}) {
+    constructor(input, init, _inMethod, _inReqId, _inBody) {
+      if (input === INTERNAL_INCOMING) {
+        this.url = init;
+        this.method = _inMethod;
+        this._headers = null;
+        this._reqId = _inReqId;
+        this._rawHeaders = undefined;
+        if (_inBody !== null) {
+          this._hasBody = true;
+          this._bytes = _inBody;
+        } else {
+          this._hasBody = false;
+          this._bytes = EMPTY_BYTES;
+        }
+        this.bodyUsed = false;
+        return;
+      }
+      if (init === undefined) init = {};
+
       const isReq = input instanceof Request;
       const rawUrl = isReq ? input.url : input instanceof URL ? input.href : String(input);
       this.url = urlParse(rawUrl).href;
@@ -371,7 +564,11 @@
       const method = init.method !== undefined ? init.method : isReq ? input.method : "GET";
       this.method = String(method).toUpperCase();
 
-      this.headers = new Headers(init.headers !== undefined ? init.headers : isReq ? input.headers : undefined);
+      this._headers = new Headers(
+        init.headers !== undefined ? init.headers : isReq ? input.headers : undefined
+      );
+      this._reqId = null;
+      this._rawHeaders = undefined;
 
       const hasExplicitBody = init.body !== undefined && init.body !== null;
       if ((this.method === "GET" || this.method === "HEAD") && hasExplicitBody) {
@@ -386,9 +583,34 @@
         this._bytes = new Uint8Array(input._bytes);
       } else {
         this._hasBody = false;
-        this._bytes = new Uint8Array(0);
+        this._bytes = EMPTY_BYTES;
       }
       this.bodyUsed = false;
+    }
+
+    get headers() {
+      if (this._headers === null) {
+        let flat = null;
+        if (this._reqId !== null) {
+          flat = httpRequestHeaders(this._reqId);
+          this._reqId = null;
+        } else if (this._rawFlatHeaders !== undefined) {
+          flat = this._rawFlatHeaders;
+          this._rawFlatHeaders = undefined;
+        }
+        const h = new Headers();
+        if (flat !== null) {
+          for (let i = 0; i < flat.length; i += 2) {
+            h.append(flat[i], flat[i + 1]);
+          }
+        } else if (this._rawHeaders !== undefined) {
+          this._headers = new Headers(this._rawHeaders);
+          this._rawHeaders = undefined;
+          return this._headers;
+        }
+        this._headers = h;
+      }
+      return this._headers;
     }
 
     async text() {
@@ -415,6 +637,17 @@
       return new Request(this);
     }
   }
+
+  const INTERNAL_INCOMING = Symbol("zia.incoming");
+  Request._fromIncoming = function (url, method, reqId, body) {
+    return new Request(INTERNAL_INCOMING, url, method, reqId, body);
+  };
+  Request._detachIncoming = function (req) {
+    if (req._reqId !== null && req._headers === null) {
+      req._rawFlatHeaders = httpRequestHeaders(req._reqId);
+      req._reqId = null;
+    }
+  };
 
   globalThis.TextEncoder = TextEncoder;
   globalThis.TextDecoder = TextDecoder;

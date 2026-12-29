@@ -3,8 +3,11 @@
 //! This crate isolates `lumen::embed` behind Zia's own types so upstream engine
 //! churn stays contained to a single boundary.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 pub use lumen::bytecode::Tier;
 pub use lumen::embed::{Ctx, NativeFn, OpState, Value};
@@ -25,7 +28,8 @@ pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig
 pub use event_loop::{
     cancel_timer, close_http_server, create_deferred, reply_http_request, schedule_timer,
     settle_promise_after, spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat,
-    spawn_write_file, start_http_server, HttpDispatcher, HttpRequestId, ServerId, TimerId,
+    spawn_write_file, start_http_server, take_http_request_headers, HttpDispatcher, HttpRequestId,
+    ServerId, TimerId,
 };
 use event_loop::{
     host_value_to_js, spawn_command, AsyncCommand, CompletionEvent, CompletionQueue, EventLoopState,
@@ -52,14 +56,164 @@ const DEFERRED_FACTORY_JS: &str = r#"
 })
 "#;
 
+/// Identity of a worker thread within a multi-worker `zia serve` process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerInfo {
+    /// Zero-based index of this worker (`0..count`).
+    pub id: usize,
+    /// Total number of workers in the process (`>= 1`).
+    pub count: usize,
+}
+
+impl Default for WorkerInfo {
+    fn default() -> Self {
+        Self { id: 0, count: 1 }
+    }
+}
+
+/// Default upper bound on distinct keys in [`SharedKv`] to prevent unbounded memory growth.
+pub const DEFAULT_MAX_KV_ENTRIES: usize = 100_000;
+
+#[derive(Debug, Clone)]
+struct KvEntry {
+    value: String,
+    expires_at: Option<Instant>,
+}
+
+impl KvEntry {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
+}
+
+/// Thread-safe in-process key-value store shared across `zia serve` workers.
+///
+/// Entries are volatile (in-memory per process), support optional TTL expiration,
+/// and are bounded by `max_entries` (default [`DEFAULT_MAX_KV_ENTRIES`]).
+#[derive(Debug, Clone)]
+pub struct SharedKv {
+    inner: Arc<RwLock<HashMap<String, KvEntry>>>,
+    max_entries: usize,
+}
+
+impl Default for SharedKv {
+    fn default() -> Self {
+        Self::with_max_entries(DEFAULT_MAX_KV_ENTRIES)
+    }
+}
+
+impl SharedKv {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(HashMap::new())),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        let now = Instant::now();
+        let expired = {
+            let guard = self.inner.read().ok()?;
+            match guard.get(key) {
+                Some(entry) if !entry.is_expired(now) => return Some(entry.value.clone()),
+                Some(_) => true,
+                None => return None,
+            }
+        };
+        if expired {
+            if let Ok(mut guard) = self.inner.write() {
+                if guard.get(key).is_some_and(|e| e.is_expired(now)) {
+                    guard.remove(key);
+                }
+            }
+        }
+        None
+    }
+
+    /// Sets `key` to `value` with an optional TTL. Returns `false` if the store is full
+    /// and `key` is new.
+    pub fn set(&self, key: String, value: String, ttl: Option<Duration>) -> bool {
+        let now = Instant::now();
+        let expires_at = ttl.map(|d| now + d);
+        if let Ok(mut m) = self.inner.write() {
+            if !m.contains_key(&key) && m.len() >= self.max_entries {
+                m.retain(|_, e| !e.is_expired(now));
+                if m.len() >= self.max_entries {
+                    return false;
+                }
+            }
+            m.insert(key, KvEntry { value, expires_at });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn delete(&self, key: &str) -> bool {
+        self.inner
+            .write()
+            .ok()
+            .and_then(|mut m| m.remove(key))
+            .is_some()
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut m) = self.inner.write() {
+            m.clear();
+        }
+    }
+
+    /// Atomically increments an integer counter stored under `key` by `delta` and returns the new value.
+    pub fn incr(&self, key: String, delta: i64) -> i64 {
+        let now = Instant::now();
+        if let Ok(mut m) = self.inner.write() {
+            let (current, expires_at) = match m.get(&key) {
+                Some(e) if !e.is_expired(now) => {
+                    (e.value.parse::<i64>().unwrap_or(0), e.expires_at)
+                }
+                _ => (0, None),
+            };
+            let next = current.saturating_add(delta);
+            if !m.contains_key(&key) && m.len() >= self.max_entries {
+                m.retain(|_, e| !e.is_expired(now));
+                if m.len() >= self.max_entries {
+                    return current;
+                }
+            }
+            m.insert(
+                key,
+                KvEntry {
+                    value: next.to_string(),
+                    expires_at,
+                },
+            );
+            next
+        } else {
+            delta
+        }
+    }
+}
+
 /// Configuration for a single-thread [`Runtime`] instance.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RuntimeConfig {
     /// Execution tier used by `lumen`. Defaults to [`Tier::Bytecode`] for low RAM
     /// and a smaller attack surface.
     pub tier: Tier,
     /// Effective capability policy. Defaults to [`Permissions::unrestricted`].
     pub permissions: Permissions,
+    /// Worker identity when running inside `zia serve`.
+    pub worker: WorkerInfo,
+    /// Process-wide shared key-value store accessible across workers via `Zia.kv`.
+    pub kv: SharedKv,
 }
 
 impl Default for RuntimeConfig {
@@ -67,6 +221,8 @@ impl Default for RuntimeConfig {
         Self {
             tier: Tier::Bytecode,
             permissions: Permissions::unrestricted(),
+            worker: WorkerInfo::default(),
+            kv: SharedKv::new(),
         }
     }
 }
@@ -185,6 +341,8 @@ impl Runtime {
             state.put(EventLoopState::default());
             state.put(PromiseTable::new(deferred_factory));
             state.put(config.permissions);
+            state.put(config.worker);
+            state.put(config.kv);
             state.put(MemoryGovernor::default());
         }
 
@@ -546,21 +704,14 @@ impl Runtime {
                         reply.send(HttpResponse::internal_error("server closed"));
                         return Ok(());
                     };
-                    let request_id = loop_state.insert_http_reply(Rc::clone(&reply));
+                    let request_id =
+                        loop_state.insert_http_reply(Rc::clone(&reply), request.headers);
                     Some((base_url, handler, dispatcher, request_id))
                 }) else {
                     return Ok(());
                 };
 
                 let full_url = format!("{base_url}{}", request.target);
-                let header_obj = {
-                    let ctx = self.engine.ctx();
-                    let obj = Value::Obj(ctx.new_object());
-                    for (k, v) in request.headers {
-                        let _ = ctx.member_set(&obj, &k, Value::Str(v.into()));
-                    }
-                    obj
-                };
                 let body_val = if request.body.is_empty() {
                     Value::Null
                 } else {
@@ -575,7 +726,6 @@ impl Runtime {
                     handler,
                     Value::Str(full_url.into()),
                     Value::Str(request.method.into()),
-                    header_obj,
                     body_val,
                 ];
                 if let Err(thrown) = self

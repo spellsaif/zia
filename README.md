@@ -7,9 +7,9 @@ See [docs/PRD.md](docs/PRD.md) for the locked architecture and [docs/BENCHMARKS.
 ## Highlights
 
 * **Pure Rust, single binary:** No C++ V8/JSC FFI boundary (`#![forbid(unsafe_code)]` enforced in `zia-cli` and `zia-ops`).
-* **Fast & lean (v0.1.0 release, `ClassAlloc`):** **`7.11 ms` p50 cold start** (`8.3×` faster than Node.js, `3.9×` faster than Bun), **`12.12 MB` peak RSS** in bytecode mode, **`15.00 MB` stripped binary**.
+* **Fast & lean (v0.1.0 release, `ClassAlloc`):** **`7.33 ms` p50 cold start** (`8.3×` faster than Node.js, `3.5×` faster than Bun), **`12.12 MB` peak RSS** in bytecode mode, **`15.04 MB` stripped binary**.
 * **Proactor I/O:** `compio` (`io_uring` on Linux with `polling` fallback, `IOCP` on Windows, `kqueue` on macOS).
-* **Multi-core HTTP/1.1, HTTP/2 & TLS:** `zia serve` spawns isolated thread-per-core workers sharing one port via `SO_REUSEPORT` (`34,067 req/s` keep-alive on 4 cores — `2.08×` Node.js single-worker), with `rustls` TLS (`{ cert, key }`), cleartext `h2c`, and TLS ALPN `h2`.
+* **Multi-core HTTP/1.1, HTTP/2 & TLS:** `zia serve` spawns isolated thread-per-core workers sharing one port via `SO_REUSEPORT` (**`46,804 req/s` 1w / `72,399 req/s` 4w** keep-alive — **`2.68×` / `4.15×` Node.js** single-worker), with `rustls` TLS (`{ cert, key }`), cleartext `h2c`, and TLS ALPN `h2`.
 * **Native TypeScript & ESM:** `oxc_transformer` type stripping + `oxc_resolver` (`tsconfig.json` `paths`, `.js` → `.ts`/`.tsx` aliases, pure-ESM `node_modules`).
 * **Opt-in Sandbox:** Zero-friction defaults; pass `--sandbox` to enforce `zia.json` / `zia.jsonc` and `--allow-*` capabilities (canonical symlink/traversal-safe paths, pre-DNS net checks).
 
@@ -51,7 +51,7 @@ Example `zia.jsonc` (schema at [docs/zia.schema.json](docs/zia.schema.json)):
 
 * **Core:** `console.log` / `warn` / `error`, `queueMicrotask`, `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`
 * **Filesystem (`Zia.*`):** `Zia.readFile`, `Zia.readTextFile`, `Zia.writeFile`, `Zia.stat` (async `compio::fs`, Two-Phase Argument Coercion)
-* **Web & Networking:** `URL`, `URLSearchParams`, `Headers`, `Request`, `Response`, `TextEncoder`, `TextDecoder`, `Zia.serve(options, handler)` (HTTP/1.1, `h2c`, TLS ALPN `h2` via `{ cert, key }`), `fetch()` (`http://` and `https://` via `rustls` + `webpki-roots`)
+* **Web & Networking:** `URL`, `URLSearchParams`, `Headers` (incl. `getSetCookie()`), `Request`, `Response`, `TextEncoder`, `TextDecoder`, `Zia.serve(options, handler)` (HTTP/1.1, `h2c`, TLS ALPN `h2` via `{ cert, key }`), `fetch()` (`http://` and `https://` via `rustls` + `webpki-roots`), `Zia.workerId` / `Zia.workerCount`, `Zia.kv` (in-process TTL KV across `zia serve` workers)
 
 ## Workspace Layout
 
