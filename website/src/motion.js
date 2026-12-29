@@ -1,11 +1,12 @@
 import { animate, inView, scroll, stagger, hover, press } from "motion";
 
 // Motion (powered by Framer Motion) handles page transitions and springs.
-// Each mascot performs one short 60fps action on entrance and rests afterward.
-// Hover, tap, or keyboard activation replays the scene without a visible control.
+// Mascots loop natively with a short resting beat, only while in the viewport.
+// Tap or keyboard activation can replay a scene, but hover is never required.
 const pref = matchMedia("(prefers-reduced-motion: reduce)");
 let paused=pref.matches;
 const visible=new Set(),played=new WeakSet(),scenes=new Set(),observers=new Map(),fallbackTimers=new Map(),replayRequests=new Map();
+const canPlay=img=>!paused&&!document.hidden&&img.isConnected&&visible.has(img);
 const activeSrc=img=>img.dataset.sceneFailed==="true"?img.dataset.sceneFallback||img.dataset.still:img.dataset.scene;
 function cancelScene(img){
   clearTimeout(fallbackTimers.get(img));fallbackTimers.delete(img);
@@ -16,19 +17,29 @@ function stopScene(img){
   if(img.dataset.still && img.getAttribute("src")!==img.dataset.still)img.src=img.dataset.still;
 }
 function playScene(img,{restart=false}={}){
-  if(paused||!visible.has(img))return;
+  if(!canPlay(img))return;
   cancelScene(img);
   const src=activeSrc(img);
   if(!src)return;
-  const start=()=>{if(!paused&&visible.has(img)){img.src=src;if(img.dataset.sceneFailed==="true")fallbackTimers.set(img,setTimeout(()=>stopScene(img),2800))}};
+  const start=()=>{
+    replayRequests.delete(img);
+    if(!canPlay(img))return;
+    img.src=src;
+    if(img.dataset.sceneFailed==="true")fallbackTimers.set(img,setTimeout(()=>{
+      if(!canPlay(img))return;
+      stopScene(img);
+      fallbackTimers.set(img,setTimeout(()=>playScene(img),2200));
+    },2800));
+  };
   if(restart&&img.getAttribute("src")===src){img.src=img.dataset.still;replayRequests.set(img,requestAnimationFrame(start))}else start();
 }
 function sync(){
   document.documentElement.classList.toggle("motion-paused",paused);
-  scenes.forEach(img=>{img.tabIndex=paused?-1:0;img.setAttribute("aria-disabled",String(paused));if(paused)stopScene(img);else if(visible.has(img))playScene(img)});
+  scenes.forEach(img=>{img.tabIndex=paused?-1:0;img.setAttribute("aria-disabled",String(paused));if(!canPlay(img))stopScene(img);else playScene(img)});
   if(paused)document.querySelectorAll("[data-reveal],[data-stagger] > *, .bar").forEach(el=>{el.style.opacity="1";el.style.transform="none"});
 }
 pref.addEventListener("change",e=>{paused=e.matches;sync()});
+document.addEventListener("visibilitychange",sync);
 function wireScenes(){
   for(const img of scenes){if(!img.isConnected){cancelScene(img);observers.get(img)?.();observers.delete(img);visible.delete(img);scenes.delete(img)}}
   document.querySelectorAll("[data-scene]").forEach(img=>{
@@ -38,7 +49,6 @@ function wireScenes(){
     img.addEventListener("error",()=>{if(img.getAttribute("src")===img.dataset.scene&&img.dataset.sceneFallback){img.dataset.sceneFailed="true";playScene(img)}});
     img.addEventListener("click",()=>playScene(img,{restart:true}));
     img.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();playScene(img,{restart:true})}});
-    img.addEventListener("pointerenter",e=>{if(e.pointerType==="mouse")playScene(img,{restart:true})});
     observers.set(img,inView(img,()=>{visible.add(img);playScene(img);return()=>{visible.delete(img);stopScene(img)}},{amount:.3}));
     stopScene(img);
   });
