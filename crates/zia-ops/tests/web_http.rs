@@ -283,3 +283,44 @@ fn shared_kv_supports_ttl_expiration() {
 
     assert_eq!(out.stdout(), vec!["before:alive", "after:null"]);
 }
+
+#[test]
+fn response_and_headers_preserve_separate_set_cookie_values() {
+    let (mut rt, out) = new_test_runtime();
+
+    rt.eval_script(
+        r#"
+        const res = new Response("ok", {
+            headers: [
+                ["Set-Cookie", "a=1"],
+                ["set-cookie", "b=2"],
+                ["X-Test", "one"],
+                ["x-test", "two"],
+            ],
+        });
+        console.log("cookies:" + JSON.stringify(res.headers.getSetCookie()));
+        console.log("get:" + res.headers.get("set-cookie"));
+        console.log("other:" + res.headers.get("x-test"));
+        const entries = [];
+        res.headers.forEach((v, k) => entries.push(`${k}=${v}`));
+        console.log("entries:" + entries.join("|"));
+        res.headers.set("Set-Cookie", "c=3");
+        console.log("afterSet:" + JSON.stringify(res.headers.getSetCookie()));
+        res.headers.delete("set-cookie");
+        console.log("afterDel:" + res.headers.has("set-cookie") + ":" + res.headers.get("set-cookie"));
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        out.stdout(),
+        vec![
+            r#"cookies:["a=1","b=2"]"#,
+            "get:a=1, b=2",
+            "other:one, two",
+            "entries:x-test=one, two|set-cookie=a=1|set-cookie=b=2",
+            r#"afterSet:["c=3"]"#,
+            "afterDel:false:null",
+        ]
+    );
+}

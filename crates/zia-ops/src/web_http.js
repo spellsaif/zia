@@ -215,9 +215,13 @@
   class Headers {
     constructor(init) {
       this._map = new Map();
+      this._setCookies = null;
       if (init instanceof Headers) {
         for (const [k, v] of init._map.entries()) {
           this._map.set(k, v);
+        }
+        if (init._setCookies !== null && init._setCookies.length > 0) {
+          this._setCookies = init._setCookies.slice();
         }
       } else if (Array.isArray(init)) {
         for (const pair of init) {
@@ -236,6 +240,14 @@
     append(name, value) {
       const key = String(name).toLowerCase();
       const val = String(value);
+      if (key === "set-cookie") {
+        if (this._setCookies === null) {
+          this._setCookies = [val];
+        } else {
+          this._setCookies.push(val);
+        }
+        return;
+      }
       if (this._map.has(key)) {
         this._map.set(key, `${this._map.get(key)}, ${val}`);
       } else {
@@ -244,37 +256,96 @@
     }
 
     delete(name) {
-      this._map.delete(String(name).toLowerCase());
+      const key = String(name).toLowerCase();
+      if (key === "set-cookie") {
+        this._setCookies = null;
+        return;
+      }
+      this._map.delete(key);
     }
 
     get(name) {
       const key = String(name).toLowerCase();
+      if (key === "set-cookie") {
+        return this._setCookies !== null && this._setCookies.length > 0
+          ? this._setCookies.join(", ")
+          : null;
+      }
       return this._map.has(key) ? this._map.get(key) : null;
     }
 
+    getSetCookie() {
+      return this._setCookies !== null ? this._setCookies.slice() : [];
+    }
+
     has(name) {
-      return this._map.has(String(name).toLowerCase());
+      const key = String(name).toLowerCase();
+      if (key === "set-cookie") {
+        return this._setCookies !== null && this._setCookies.length > 0;
+      }
+      return this._map.has(key);
     }
 
     set(name, value) {
-      this._map.set(String(name).toLowerCase(), String(value));
+      const key = String(name).toLowerCase();
+      const val = String(value);
+      if (key === "set-cookie") {
+        this._setCookies = [val];
+        return;
+      }
+      this._map.set(key, val);
     }
 
     entries() {
-      return this._map.entries();
+      if (this._setCookies === null || this._setCookies.length === 0) {
+        return this._map.entries();
+      }
+      const out = [];
+      for (const pair of this._map.entries()) {
+        out.push(pair);
+      }
+      for (let i = 0; i < this._setCookies.length; i++) {
+        out.push(["set-cookie", this._setCookies[i]]);
+      }
+      return out[Symbol.iterator]();
     }
 
     keys() {
-      return this._map.keys();
+      if (this._setCookies === null || this._setCookies.length === 0) {
+        return this._map.keys();
+      }
+      const out = [];
+      for (const k of this._map.keys()) {
+        out.push(k);
+      }
+      for (let i = 0; i < this._setCookies.length; i++) {
+        out.push("set-cookie");
+      }
+      return out[Symbol.iterator]();
     }
 
     values() {
-      return this._map.values();
+      if (this._setCookies === null || this._setCookies.length === 0) {
+        return this._map.values();
+      }
+      const out = [];
+      for (const v of this._map.values()) {
+        out.push(v);
+      }
+      for (let i = 0; i < this._setCookies.length; i++) {
+        out.push(this._setCookies[i]);
+      }
+      return out[Symbol.iterator]();
     }
 
     forEach(callback, thisArg) {
       for (const [k, v] of this._map.entries()) {
         callback.call(thisArg, v, k, this);
+      }
+      if (this._setCookies !== null) {
+        for (let i = 0; i < this._setCookies.length; i++) {
+          callback.call(thisArg, this._setCookies[i], "set-cookie", this);
+        }
       }
     }
 
@@ -519,20 +590,25 @@
 
     get headers() {
       if (this._headers === null) {
+        let flat = null;
         if (this._reqId !== null) {
-          const flat = httpRequestHeaders(this._reqId);
+          flat = httpRequestHeaders(this._reqId);
           this._reqId = null;
-          const h = new Headers();
-          if (flat !== null) {
-            for (let i = 0; i < flat.length; i += 2) {
-              h.append(flat[i], flat[i + 1]);
-            }
+        } else if (this._rawFlatHeaders !== undefined) {
+          flat = this._rawFlatHeaders;
+          this._rawFlatHeaders = undefined;
+        }
+        const h = new Headers();
+        if (flat !== null) {
+          for (let i = 0; i < flat.length; i += 2) {
+            h.append(flat[i], flat[i + 1]);
           }
-          this._headers = h;
-        } else {
+        } else if (this._rawHeaders !== undefined) {
           this._headers = new Headers(this._rawHeaders);
           this._rawHeaders = undefined;
+          return this._headers;
         }
+        this._headers = h;
       }
       return this._headers;
     }
@@ -565,6 +641,12 @@
   const INTERNAL_INCOMING = Symbol("zia.incoming");
   Request._fromIncoming = function (url, method, reqId, body) {
     return new Request(INTERNAL_INCOMING, url, method, reqId, body);
+  };
+  Request._detachIncoming = function (req) {
+    if (req._reqId !== null && req._headers === null) {
+      req._rawFlatHeaders = httpRequestHeaders(req._reqId);
+      req._reqId = null;
+    }
   };
 
   globalThis.TextEncoder = TextEncoder;
