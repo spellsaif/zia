@@ -8,6 +8,8 @@ use std::rc::Rc;
 
 pub use lumen::bytecode::Tier;
 pub use lumen::embed::{Ctx, NativeFn, OpState, Value};
+#[cfg(not(target_arch = "wasm32"))]
+pub use lumen::fastalloc::ClassAlloc;
 pub use lumen::{Completion, Engine, ParseError};
 
 pub mod config;

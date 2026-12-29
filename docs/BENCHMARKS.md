@@ -1,28 +1,64 @@
 # Zia v0.1 Release Benchmarks
 
-Baseline measurements taken on Linux (release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, lean default features — `intl`/`temporal` off) using `python3 scripts/bench.py`.
+Measurements taken on Linux (4 CPU cores, release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, lean default features — `intl`/`temporal` off) using `python3 scripts/bench_keepalive.py` (`wrk 4.1.0`, `-t2 -c64 -d5s --latency`) comparing Zia (`Tier::Bytecode`) against Node.js `v22.23.5` and Bun `1.2.14`.
 
-## PRD Targets vs Measured Baseline
+## Cold Start, Peak RSS & Binary Size
 
-| Metric | PRD v1.0 Target | Measured (unstripped release) | Status |
+| Runtime | Binary Size | Cold Start (min / p50 / p99, n=20) | Peak RSS |
 | :--- | :--- | :--- | :--- |
-| **Binary Size** | Single lean binary | `14.25 MB` | Baseline recorded |
-| **Cold Start (`zia run hello.js`)** | `< 15 ms` | **`9.77 ms` p50** (`7.97 ms` min, `24.62 ms` p99, n=30) | **Beating target** |
-| **Peak RSS (bytecode mode)** | `< 20 MB` | **`12.75 MB`** (`13,056 KB`) | **36% under budget** |
-| **HTTP `1` worker (`Connection: close`)** | — | `1,252 req/s` (`10.45 ms` p50, `36.72 ms` p99) | Client-limited* |
-| **HTTP `4` workers (`SO_REUSEPORT`)** | Beat Node.js under high concurrency | `1,243 req/s` (`10.69 ms` p50, `34.31 ms` p99) | Client-limited* |
+| **Zia (`ClassAlloc`, stripped)** | **`15.00 MB`** | **`6.84 / 7.11 / 7.51 ms`** | **`12.12 MB`** |
+| Zia (system allocator, stripped) | `14.64 MB` | `7.31 / 8.10 / 13.05 ms` | `12.00 MB` |
+| Bun `1.2.14` | — | `25.26 / 27.55 / 36.98 ms` | `23.24 MB` |
+| Node.js `v22.23.5` | — | `54.65 / 58.88 / 65.35 ms` | `23.24 MB` |
 
-> \* **Note on HTTP benchmark harness:** `scripts/bench.py` uses a pure-Python `ThreadPoolExecutor` opening a new TCP socket per request (`Connection: close`). It is a smoke/regression harness, not a saturating load generator; future comparisons against Node.js and Bun should use `oha` or `wrk` with HTTP keep-alive.
+> Zia beats the PRD `< 15 ms` cold-start target by **more than 2×** (`7.11 ms` p50, **8.3× faster than Node.js**, **3.9× faster than Bun**) and stays **39% under** the `< 20 MB` peak RSS budget (**nearly half** of Node.js and Bun).
+
+## Keep-Alive HTTP Throughput (`wrk -t2 -c64 -d5s --latency`)
+
+### Run B — `lumen::fastalloc::ClassAlloc` (kept in `zia-cli`)
+
+| Server | Throughput | Ratio vs Node (1w) | Latency (p50 / p99) |
+| :--- | :--- | :--- | :--- |
+| **Zia `--workers=4` (`SO_REUSEPORT`, `ClassAlloc`)** | **`34,067 req/s`** | **`2.08×`** | **`1.57 ms` / `14.95 ms`** |
+| Zia `--workers=1` (`ClassAlloc`) | `13,656 req/s` | `0.83×` | `4.07 ms` / `16.36 ms` |
+| Node.js `v22.23.5` (`http.createServer`, 1 worker) | `16,365 req/s` | `1.00×` | `3.82 ms` / `5.26 ms` |
+| Bun `1.2.14` (`Bun.serve`, 1 worker) | `54,022 req/s` | `3.30×` | `1.06 ms` / `3.39 ms` |
+
+### Run A — System Allocator Baseline (before `ClassAlloc`)
+
+| Server | Throughput | Ratio vs Node (1w) | Latency (p50 / p99) |
+| :--- | :--- | :--- | :--- |
+| Zia `--workers=4` (`SO_REUSEPORT`, sysalloc) | `27,544 req/s` | `2.00×` | `1.78 ms` / `20.08 ms` |
+| Zia `--workers=1` (sysalloc) | `9,049 req/s` | `0.66×` | `5.74 ms` / `30.66 ms` |
+| Node.js `v22.23.5` (`http.createServer`, 1 worker) | `13,770 req/s` | `1.00×` | `4.16 ms` / `18.93 ms` |
+| Bun `1.2.14` (`Bun.serve`, 1 worker) | `42,255 req/s` | `3.07×` | `1.27 ms` / `5.10 ms` |
+
+### Allocator Decision: Keep `lumen::fastalloc::ClassAlloc`
+
+- Relative to Node.js in the same host run, `ClassAlloc` lifted single-worker `Zia.serve()` from **`0.66×` → `0.83×` (+26% relative gain)** and 4-worker `Zia.serve()` from **`2.00×` → `2.08×`**, while cutting single-worker p99 latency nearly in half (`30.66 ms` → `16.36 ms`).
+- Enables `lumen::fastalloc::trim()` invoked by `lumen`'s cycle collector after large sweeps (`garbage >= 50_000`).
+- Trade-off: `+0.36 MB` stripped binary size (`14.64 MB` → `15.00 MB`) and `+0.12 MB` peak RSS (`12.00 MB` → `12.12 MB`), with zero `unsafe` code added to `zia-cli`.
+
+> **Note:** Zia achieves these numbers in pure bytecode interpreter mode (`Tier::Bytecode`), without enabling `--jit`.
+
+## Historical Smoke Baseline (`scripts/bench.py`, `Connection: close`)
+
+| Metric | Value |
+| :--- | :--- |
+| Unstripped binary size (pre-PR #11) | `14.25 MB` |
+| Cold start (n=30) | `9.77 ms` p50 (`7.97 ms` min, `24.62 ms` p99) |
+| Peak RSS | `12.75 MB` (`13,056 KB`) |
+| HTTP 1w / 4w (`Connection: close`, Python client) | `1,252 req/s` / `1,243 req/s` (client-limited) |
 
 ## Reproducing
 
 ```sh
 cargo build --release -p zia-cli
-python3 scripts/bench.py
+python3 scripts/bench_keepalive.py   # requires wrk (optional: node, bun)
+python3 scripts/bench.py             # pure-Python smoke regression harness
 ```
 
-## Optimization Ideas Surfaced
-1. Switch `zia-cli` global allocator to `lumen::fastalloc::ClassAlloc` (opt-in allocator already exported by `lumen`) and compare RSS + throughput.
-2. Add `strip = true` and measure stripped release binary size.
-3. Add a keep-alive `oha`/`wrk` benchmark comparing `zia serve` vs Node.js and Bun.
-4. Precompile `web_http.js` / `serve.js` / `fetch.js` bootstrap snapshots to cut cold-start p50 even further.
+## Post-v0.1 Optimization Ideas
+1. Precompile `web_http.js` / `serve.js` / `fetch.js` bootstrap snapshots to cut cold-start p50 even further.
+2. Benchmark `--jit` mode and HTTP/2 multiplexed `h2c` workloads (`h2load` / `oha`).
+3. Reduce per-request JS object allocations in `serve.js` (`new Request` / `Headers` fast path) to close the single-worker gap with Node.js and Bun.

@@ -12,6 +12,10 @@ use std::process::ExitCode;
 use zia_core::{Permissions, Runtime, RuntimeConfig, Tier, ZiaConfig};
 use zia_ops::install_core;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_ALLOC: zia_core::ClassAlloc = zia_core::ClassAlloc;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\

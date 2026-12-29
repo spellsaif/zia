@@ -7,9 +7,9 @@ See [docs/PRD.md](docs/PRD.md) for the locked architecture and [docs/BENCHMARKS.
 ## Highlights
 
 * **Pure Rust, single binary:** No C++ V8/JSC FFI boundary (`#![forbid(unsafe_code)]` enforced in `zia-cli` and `zia-ops`).
-* **Fast & lean (release baseline):** **`9.77 ms` p50 cold start**, **`12.75 MB` peak RSS** in bytecode mode.
+* **Fast & lean (v0.1.0 release, `ClassAlloc`):** **`7.11 ms` p50 cold start** (`8.3×` faster than Node.js, `3.9×` faster than Bun), **`12.12 MB` peak RSS** in bytecode mode, **`15.00 MB` stripped binary**.
 * **Proactor I/O:** `compio` (`io_uring` on Linux with `polling` fallback, `IOCP` on Windows, `kqueue` on macOS).
-* **Multi-core HTTP:** `zia serve` spawns isolated thread-per-core workers sharing one port via `SO_REUSEPORT`.
+* **Multi-core HTTP/1.1, HTTP/2 & TLS:** `zia serve` spawns isolated thread-per-core workers sharing one port via `SO_REUSEPORT` (`34,067 req/s` keep-alive on 4 cores — `2.08×` Node.js single-worker), with `rustls` TLS (`{ cert, key }`), cleartext `h2c`, and TLS ALPN `h2`.
 * **Native TypeScript & ESM:** `oxc_transformer` type stripping + `oxc_resolver` (`tsconfig.json` `paths`, `.js` → `.ts`/`.tsx` aliases, pure-ESM `node_modules`).
 * **Opt-in Sandbox:** Zero-friction defaults; pass `--sandbox` to enforce `zia.json` / `zia.jsonc` and `--allow-*` capabilities (canonical symlink/traversal-safe paths, pre-DNS net checks).
 
@@ -51,14 +51,14 @@ Example `zia.jsonc` (schema at [docs/zia.schema.json](docs/zia.schema.json)):
 
 * **Core:** `console.log` / `warn` / `error`, `queueMicrotask`, `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`
 * **Filesystem (`Zia.*`):** `Zia.readFile`, `Zia.readTextFile`, `Zia.writeFile`, `Zia.stat` (async `compio::fs`, Two-Phase Argument Coercion)
-* **Web & Networking:** `URL`, `URLSearchParams`, `Headers`, `Request`, `Response`, `TextEncoder`, `TextDecoder`, `Zia.serve(options, handler)`, `fetch()` (`http://`; `https://` TLS pending)
+* **Web & Networking:** `URL`, `URLSearchParams`, `Headers`, `Request`, `Response`, `TextEncoder`, `TextDecoder`, `Zia.serve(options, handler)` (HTTP/1.1, `h2c`, TLS ALPN `h2` via `{ cert, key }`), `fetch()` (`http://` and `https://` via `rustls` + `webpki-roots`)
 
 ## Workspace Layout
 
 | Crate | Purpose | Safety |
 | :--- | :--- | :--- |
-| `crates/zia-cli` | `zia` binary (`run`, `serve`, `eval`), CLI flags, `zia.jsonc` discovery, worker spawning | `#![forbid(unsafe_code)]` |
-| `crates/zia-core` | `lumen` + lazy `compio` event loop, `PromiseTable`, HTTP/1.1 codec, `Permissions`, `ZiaConfig`, `MemoryGovernor` | Adapter boundary for `lumen` |
+| `crates/zia-cli` | `zia` binary (`run`, `serve`, `eval`), `ClassAlloc`, CLI flags, `zia.jsonc` discovery, worker spawning | `#![forbid(unsafe_code)]` |
+| `crates/zia-core` | `lumen` + lazy `compio` event loop, HTTP/1.1 + HTTP/2 (`h2`) + `rustls` TLS, `PromiseTable`, `Permissions`, `ZiaConfig`, `MemoryGovernor` (cycle GC) | Adapter boundary for `lumen` |
 | `crates/zia-ops` | Host APIs (`console`, timers, `Zia.*`, Web HTTP, `Zia.serve`, `fetch`) | `#![forbid(unsafe_code)]` |
 | `crates/zia-ts` | TypeScript/JSX stripping (`oxc_transformer`) & module resolution (`oxc_resolver`) | Pure Rust |
 
