@@ -27,3 +27,5 @@
 .benchmark:nth-child(n+4){border-top:1px solid var(--line);padding-top:25px}
 .benchmark:nth-child(3n+1){border-left:0;padding-left:0}
 @media(max-width:760px){.benchmark-context{grid-template-columns:1fr;gap:9px;padding-top:15px;margin-bottom:20px}.benchmark:nth-child(n+4){padding-top:20px}.benchmark:nth-child(3n+1){border-left:0;padding-left:0}}
+
+.lede .engine-link{color:inherit;text-decoration:underline;text-decoration-color:currentColor;text-underline-offset:4px;font-weight:600}.lede .engine-link:hover{color:var(--accent,#c65b23)}.arch-copy .text-link+.text-link{margin-top:12px}
