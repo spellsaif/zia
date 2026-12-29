@@ -1,6 +1,6 @@
 # Zia
 
-A pure-Rust JavaScript and TypeScript runtime fusing the standalone [`lumen`](https://github.com/spellsaif/lumen) engine with thread-per-core completion I/O (`compio`), opt-in `--sandbox` capabilities, and zero-config TypeScript via Oxc.
+A pure-Rust JavaScript and TypeScript runtime fusing the standalone [`lumen`](https://github.com/lucid-softworks/lumen) engine with thread-per-core completion I/O (`compio`), opt-in `--sandbox` capabilities, and zero-config TypeScript via Oxc.
 
 **Status: alpha.** API coverage and behavior are evolving. Take the early benchmark numbers with a grain of salt: Zia's current lean implementation has a narrower scope than Bun or Node.js, so the tests are not feature-equivalent or a measure of production performance. See the [website and documentation](https://spellsaif.github.io/zia/).
 
