@@ -1,0 +1,11 @@
+{
+  "dependencies": {
+    "esbuild": "^0.28.2",
+    "motion": "^15.0.3"
+  },
+  "name": "zia-site",
+  "private": true,
+  "scripts": {
+    "build": "esbuild src/motion.js --bundle --minify --format=esm --outfile=dist/motion.js"
+  }
+}
