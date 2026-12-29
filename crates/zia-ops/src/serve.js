@@ -52,6 +52,9 @@
 
   function extractFlatHeaders(res) {
     if (res._headers !== null) {
+      if (res._headers._map === null) {
+        return res._headers._rawFlat;
+      }
       const m = res._headers._map;
       const sc = res._headers._setCookies;
       if (m.size === 0 && (sc === null || sc.length === 0)) return null;

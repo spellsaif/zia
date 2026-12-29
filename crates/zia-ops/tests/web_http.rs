@@ -324,3 +324,76 @@ fn response_and_headers_preserve_separate_set_cookie_values() {
         ]
     );
 }
+
+#[test]
+fn url_lazy_search_params_scans_and_syncs_mutations() {
+    let (mut rt, out) = new_test_runtime();
+
+    rt.eval_script(
+        r#"
+        const u = new URL("http://127.0.0.1:8080/api/items?a=1&name=hello+world&enc=a%20b&a=2");
+        console.log("get:" + u.searchParams.get("a"), u.searchParams.get("name"), u.searchParams.get("enc"), u.searchParams.get("missing"));
+        console.log("has:" + u.searchParams.has("name"), u.searchParams.has("nope"));
+        u.searchParams.set("a", "99");
+        console.log("mut:" + u.search, u.href);
+
+        const empty = new URL("http://127.0.0.1:8080");
+        console.log("empty:" + empty.pathname, empty.href, empty.search);
+        "#,
+    )
+    .expect("lazy URL.searchParams test must succeed");
+
+    assert_eq!(
+        out.stdout(),
+        vec![
+            "get:1 hello world a b null",
+            "has:true false",
+            "mut:?a=99&name=hello+world&enc=a+b http://127.0.0.1:8080/api/items?a=99&name=hello+world&enc=a+b",
+            "empty:/ http://127.0.0.1:8080/ ",
+        ]
+    );
+}
+
+#[test]
+fn response_json_fast_path_is_isolated_and_preserves_status() {
+    let (mut rt, out) = new_test_runtime();
+
+    rt.eval_script(
+        r#"
+        const r1 = Response.json({ ok: true }, { status: 201, statusText: "Created" });
+        r1.headers.set("x-only", "r1");
+        const r2 = Response.json({ ok: false });
+        console.log(r1.status, r1.statusText, r1.headers.get("content-type"), r1.headers.get("x-only"));
+        console.log(r2.status, r2.headers.get("content-type"), r2.headers.get("x-only"));
+        "#,
+    )
+    .expect("Response.json fast path test must succeed");
+
+    assert_eq!(
+        out.stdout(),
+        vec![
+            "201 Created application/json r1",
+            "200 application/json null",
+        ]
+    );
+}
+
+#[test]
+fn url_search_params_handles_plus_and_trailing_empty_and_raw_mutation() {
+    let (mut rt, out) = new_test_runtime();
+
+    rt.eval_script(
+        r#"
+        const p = new URLSearchParams("?flag&x=1&y=two%2Fthree&k=a+b");
+        console.log(p.get("flag"), p.get("x"), p.get("y"), p.get("k"), p.has("flag"));
+        p.delete("x");
+        console.log(p.toString());
+        "#,
+    )
+    .expect("URLSearchParams raw scan test must succeed");
+
+    assert_eq!(
+        out.stdout(),
+        vec![" 1 two/three a b true", "flag=&y=two%2Fthree&k=a+b"]
+    );
+}
