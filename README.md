@@ -2,7 +2,7 @@
 
 A pure-Rust JavaScript and TypeScript runtime fusing the standalone [`lumen`](https://github.com/lucid-softworks/lumen) engine with thread-per-core completion I/O (`compio`), opt-in `--sandbox` capabilities, and zero-config TypeScript via Oxc.
 
-**Status: alpha.** API coverage and behavior are evolving. Take the early benchmark numbers with a grain of salt: Zia's current lean implementation has a narrower scope than Bun or Node.js, so the tests are not feature-equivalent or a measure of production performance. See the [website and documentation](https://spellsaif.github.io/zia/).
+**Status: alpha.** API coverage and behavior are evolving. Take the early benchmark numbers with a grain of salt: Zia's current lean implementation has a narrower scope than Bun or Node.js, so the tests are not feature-equivalent or a measure of production performance. The four-worker figures are historical results reported in [PR #17](https://github.com/spellsaif/zia/pull/17); its exact launch scripts were not committed. For repeatable new multi-core tests, see [the multi-core benchmark harness](scripts/bench_multicore.py). See the [website and documentation](https://spellsaif.github.io/zia/).
 
 See [docs/PRD.md](docs/PRD.md) for the locked architecture and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured release numbers.
 
@@ -11,7 +11,7 @@ See [docs/PRD.md](docs/PRD.md) for the locked architecture and [docs/BENCHMARKS.
 * **Pure Rust, single binary:** No C++ V8/JSC FFI boundary (`#![forbid(unsafe_code)]` enforced in `zia-cli` and `zia-ops`).
 * **Early measurements (v0.1.0 alpha, `ClassAlloc`):** **`7.33 ms` p50 cold start** (measured against `60.76 ms` for Node.js v22.23.5 and `25.65 ms` for Bun 1.2.14 in this specific test), **`12.12 MB` peak RSS** in bytecode mode, **`15.04 MB` stripped binary**.
 * **Proactor I/O:** `compio` (`io_uring` on Linux with `polling` fallback, `IOCP` on Windows, `kqueue` on macOS).
-* **Multi-core HTTP/1.1, HTTP/2 & TLS:** `zia serve` spawns isolated thread-per-core workers sharing one port via `SO_REUSEPORT` (project-run microbenchmarks: **`70,426 req/s` 1w plaintext**, **`111,066 req/s` 4w high-concurrency plaintext** at `23.3 MB` RSS, **`82,326 req/s` 4w JSON** at `18.2 MB` RSS; see the full benchmark notes, including cases where Bun or Node.js leads), with auto-JIT (bytecode under `--sandbox`), `rustls` TLS (`{ cert, key }`), cleartext `h2c`, and TLS ALPN `h2`.
+* **Multi-core HTTP/1.1, HTTP/2 & TLS:** `zia serve` spawns isolated thread-per-core workers sharing one port via `SO_REUSEPORT` (historical reported project-run microbenchmarks: **`70,426 req/s` 1w plaintext**, **`111,066 req/s` 4w high-concurrency plaintext** at `23.3 MB` RSS, **`82,326 req/s` 4w JSON** at `18.2 MB` RSS; see the full benchmark notes, including cases where Bun or Node.js leads), with auto-JIT (bytecode under `--sandbox`), `rustls` TLS (`{ cert, key }`), cleartext `h2c`, and TLS ALPN `h2`.
 * **Native TypeScript & ESM:** `oxc_transformer` type stripping + `oxc_resolver` (`tsconfig.json` `paths`, `.js` → `.ts`/`.tsx` aliases, pure-ESM `node_modules`).
 * **Opt-in Sandbox:** Zero-friction defaults; pass `--sandbox` to enforce `zia.json` / `zia.jsonc` and `--allow-*` capabilities (canonical symlink/traversal-safe paths, pre-DNS net checks).
 

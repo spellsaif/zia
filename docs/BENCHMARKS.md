@@ -2,7 +2,9 @@
 
 > **Alpha benchmark disclaimer — take these numbers with a grain of salt.** Zia is still an alpha runtime with a much narrower implementation scope than Bun and Node.js. Its lean default build omits optional Intl and Temporal features and does not yet carry the same breadth of APIs, compatibility layers, ecosystem integrations or tooling. These project-run microbenchmarks are limited to the documented test setup; they are not feature-equivalent comparisons, independent validation or a predictor of real-world performance. The numbers may change as Zia matures. Bun leads in several four-worker scenarios, and both Bun and Node.js lead Zia in the measured four-worker URL + Headers and POST JSON echo workloads.
 
-Measurements taken on Linux (4 CPU cores, release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, lean default features — `intl`/`temporal` off) using `python3 scripts/bench_keepalive.py` (`wrk 4.1.0`, `-t2 -c64 -d5s --latency`) comparing Zia (bytecode for the startup/RSS measurements and earlier HTTP runs; auto-JIT for the unrestricted Run D HTTP tests) against Node.js `v22.23.5` and Bun `1.2.14`.
+**Reproducibility note:** The historical Run D values below were reported in [PR #17](https://github.com/spellsaif/zia/pull/17); the exact multi-process launch commands and workload implementation for that run were not committed. The original `scripts/bench_keepalive.py` tests plaintext only, with one and four Zia workers, and one Node.js/Bun server process each. Do not treat it as reproducing the complete Run D table. A four-way comparison is possible with Node.js [`cluster`](https://nodejs.org/api/cluster.html) processes and Bun [`reusePort`](https://bun.com/guides/http/cluster) processes. The new `scripts/bench_multicore.py` makes those configurations and workload definitions explicit for future runs; it is not the original Run D implementation, and numbers have not been remeasured by this change.
+
+Measurements taken on Linux (4 CPU cores, release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, lean default features — `intl`/`temporal` off); the original plaintext harness uses `python3 scripts/bench_keepalive.py` and Run D reports `wrk 4.1.0` (`-t2 -c64 -d5s --latency`) comparing Zia (bytecode for the startup/RSS measurements and earlier HTTP runs; auto-JIT for the unrestricted Run D HTTP tests) against Node.js `v22.23.5` and Bun `1.2.14`.
 
 ## Cold Start, Peak RSS & Binary Size
 
@@ -18,7 +20,7 @@ Measurements taken on Linux (4 CPU cores, release profile: `opt-level = 3`, `lto
 
 ## Keep-Alive HTTP Throughput (`wrk --latency`, Linux 4 cores)
 
-### Run D — `perf/http-and-runtime-fast-paths` (lazy `URL.searchParams` + `URLSearchParams` raw scan, fast `http://` URL parse, lazy `Headers._rawFlat`, `Response.json()` fast path, auto-JIT on unsandboxed `zia serve`)
+### Historical Run D (reported in PR #17; exact original launch scripts unavailable) — `perf/http-and-runtime-fast-paths` (lazy `URL.searchParams` + `URLSearchParams` raw scan, fast `http://` URL parse, lazy `Headers._rawFlat`, `Response.json()` fast path, auto-JIT on unsandboxed `zia serve`)
 
 | Scenario | Zia `0.1.0` (auto-JIT) | Node.js `v22.23.5` | Bun `1.2.14` | vs Node | vs Bun |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -85,7 +87,8 @@ Measurements taken on Linux (4 CPU cores, release profile: `opt-level = 3`, `lto
 
 ```sh
 cargo build --release -p zia-cli
-python3 scripts/bench_keepalive.py   # requires wrk (optional: node, bun)
+python3 scripts/bench_keepalive.py   # plaintext; requires wrk (optional: node, bun)
+python3 scripts/bench_multicore.py   # new Linux harness; requires wrk, node, bun
 python3 scripts/bench.py             # pure-Python smoke regression harness
 ```
 
