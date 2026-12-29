@@ -1154,8 +1154,8 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lumen"
-version = "0.1.9"
-source = "git+https://github.com/spellsaif/lumen.git?rev=abe9573270989094157662040d877807a52aab9e#abe9573270989094157662040d877807a52aab9e"
+version = "0.1.23"
+source = "git+https://github.com/spellsaif/lumen.git?rev=0ae0f75b45ad5c602966dd9100f22f7bbea0eabe#0ae0f75b45ad5c602966dd9100f22f7bbea0eabe"
 
 [[package]]
 name = "matchers"

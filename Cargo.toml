@@ -14,9 +14,9 @@ rust-version = "1.88"
 repository = "https://github.com/spellsaif/zia"
 
 [workspace.dependencies]
-# Pinned to spellsaif/lumen HEAD so future telemetry/GC patches stay traceable.
+# Pinned to spellsaif/lumen (synced with upstream v0.1.23; 610 commits ahead of abe9573).
 # `intl` and `temporal` stay opt-in to keep builds, binaries, and cold starts lean.
-lumen = { git = "https://github.com/spellsaif/lumen.git", rev = "abe9573270989094157662040d877807a52aab9e", default-features = false, features = ["embed"] }
+lumen = { git = "https://github.com/spellsaif/lumen.git", rev = "0ae0f75b45ad5c602966dd9100f22f7bbea0eabe", default-features = false, features = ["embed"] }
 bytes = "1.12.2"
 compio = { version = "0.19.2", default-features = false, features = ["runtime", "time", "fs", "net", "tls", "rustls", "ring", "io-compat", "io-uring", "polling"] }
 futures-io = "0.3"
