@@ -148,7 +148,7 @@ fn parse_args(args: Vec<String>) -> Result<Command, String> {
     }
 }
 
-fn build_runtime_config(flags: &CliFlags) -> Result<RuntimeConfig, String> {
+fn build_runtime_config(flags: &CliFlags, auto_jit: bool) -> Result<RuntimeConfig, String> {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let loaded = match &flags.config_path {
         Some(path) => {
@@ -171,10 +171,17 @@ fn build_runtime_config(flags: &CliFlags) -> Result<RuntimeConfig, String> {
             }),
     };
 
-    let mut tier = loaded
-        .as_ref()
-        .map(|(_, cfg)| cfg.jit.to_tier())
-        .unwrap_or(Tier::Bytecode);
+    let mut tier = match loaded.as_ref().map(|(_, cfg)| cfg.jit) {
+        Some(zia_core::JitMode::Jit) => Tier::Jit,
+        Some(zia_core::JitMode::Bytecode) => Tier::Bytecode,
+        Some(zia_core::JitMode::Auto) | None => {
+            if auto_jit && !flags.sandbox {
+                Tier::Jit
+            } else {
+                Tier::Bytecode
+            }
+        }
+    };
     if flags.jit {
         tier = Tier::Jit;
     }
@@ -225,7 +232,7 @@ fn build_runtime_config(flags: &CliFlags) -> Result<RuntimeConfig, String> {
 }
 
 fn execute_source(source: &str, flags: &CliFlags) -> ExitCode {
-    let config = match build_runtime_config(flags) {
+    let config = match build_runtime_config(flags, false) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("error: {err}");
@@ -250,7 +257,11 @@ struct PreparedModule {
     base_config: RuntimeConfig,
 }
 
-fn prepare_module(path: &std::path::Path, flags: &CliFlags) -> Result<PreparedModule, ExitCode> {
+fn prepare_module(
+    path: &std::path::Path,
+    flags: &CliFlags,
+    auto_jit: bool,
+) -> Result<PreparedModule, ExitCode> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = match fs::read_to_string(&canonical) {
         Ok(source) => source,
@@ -266,7 +277,7 @@ fn prepare_module(path: &std::path::Path, flags: &CliFlags) -> Result<PreparedMo
             return Err(ExitCode::from(1));
         }
     };
-    let base_config = match build_runtime_config(flags) {
+    let base_config = match build_runtime_config(flags, auto_jit) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("error: {err}");
@@ -317,7 +328,7 @@ fn run_prepared_module(source: &str, entry_key: &str, config: RuntimeConfig) -> 
 }
 
 fn execute_module(path: &std::path::Path, flags: &CliFlags) -> ExitCode {
-    let prepared = match prepare_module(path, flags) {
+    let prepared = match prepare_module(path, flags, false) {
         Ok(p) => p,
         Err(code) => return code,
     };
@@ -368,7 +379,7 @@ fn execute_serve(file: String, flags: CliFlags) -> ExitCode {
     }
 
     // Read, strip TypeScript, and validate config once before spawning any worker threads.
-    let prepared = match prepare_module(std::path::Path::new(&file), &flags) {
+    let prepared = match prepare_module(std::path::Path::new(&file), &flags, true) {
         Ok(p) => p,
         Err(code) => return code,
     };

@@ -312,23 +312,19 @@ fn zia_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
         .unwrap_or_default();
     let origin = parsed.origin().ascii_serialization();
 
-    let obj = Value::Obj(ctx.new_object());
-    for (k, v) in [
-        ("href", parsed.as_str().to_string()),
-        ("origin", origin),
-        ("protocol", format!("{}:", parsed.scheme())),
-        ("username", parsed.username().to_string()),
-        ("password", parsed.password().unwrap_or("").to_string()),
-        ("host", host),
-        ("hostname", parsed.host_str().unwrap_or("").to_string()),
-        ("port", port),
-        ("pathname", parsed.path().to_string()),
-        ("search", search),
-        ("hash", hash),
-    ] {
-        ctx.member_set(&obj, k, Value::Str(v.into()))?;
-    }
-    Ok(obj)
+    Ok(ctx.make_array(vec![
+        Value::Str(parsed.as_str().into()),
+        Value::Str(origin.into()),
+        Value::Str(format!("{}:", parsed.scheme()).into()),
+        Value::Str(parsed.username().into()),
+        Value::Str(parsed.password().unwrap_or("").into()),
+        Value::Str(host.into()),
+        Value::Str(parsed.host_str().unwrap_or("").into()),
+        Value::Str(port.into()),
+        Value::Str(parsed.path().into()),
+        Value::Str(search.into()),
+        Value::Str(hash.into()),
+    ]))
 }
 
 fn zia_utf8_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {

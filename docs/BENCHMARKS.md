@@ -14,9 +14,26 @@ Measurements taken on Linux (4 CPU cores, release profile: `opt-level = 3`, `lto
 
 > Zia beats the PRD `< 15 ms` cold-start target by **more than 2×** (`7.33 ms` p50, **8.3× faster than Node.js**, **3.5× faster than Bun**) and stays **39% under** the `< 20 MB` peak RSS budget (**nearly half** of Node.js and Bun).
 
-## Keep-Alive HTTP Throughput (`wrk -t2 -c64 -d5s --latency`)
+## Keep-Alive HTTP Throughput (`wrk --latency`, Linux 4 cores)
 
-### Run C — `perf/zia-optimizations` (lazy headers, flat `Response`, sync fast path, `PreparedModule`, `ClassAlloc`)
+### Run D — `perf/http-and-runtime-fast-paths` (lazy `URL.searchParams` + `URLSearchParams` raw scan, fast `http://` URL parse, lazy `Headers._rawFlat`, `Response.json()` fast path, auto-JIT on unsandboxed `zia serve`)
+
+| Scenario | Zia `0.1.0` (auto-JIT) | Node.js `v22.23.5` | Bun `1.2.14` | vs Node | vs Bun |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Plaintext 1w** (`-t2 -c64`) | **`70,426 req/s`** (`0.81/1.43ms`, `12.7MB`) | `18,160` (`40.9MB`) | `59,071` (`22.4MB`) | **3.88×** | **1.19×** |
+| **Plaintext 4w** (`-t2 -c64`) | `80,939 req/s` (`0.50/2.68ms`, `18.0MB`) | `69,403` (`179.4MB`) | **`120,565`** (`105.5MB`) | **1.17×** | `0.67×` |
+| **Plaintext 4w high-conc** (`-t4 -c256`) | `111,066 req/s` (`1.61/7.06ms`, `23.3MB`) | `57,333` (`195.2MB`, `219ms` p99) | **`140,238`** (`105.9MB`) | **1.94×** | `0.79×` |
+| **JSON 1w** (`-t2 -c64`) | `59,617 req/s` (`0.96/1.82ms`, `12.7MB`) | `16,101` (`41.7MB`) | **`60,124`** (`23.2MB`) | **3.70×** | **0.99×** |
+| **JSON 4w** (`-t2 -c64`) | `82,326 req/s` (`0.49/3.64ms`, `18.2MB`) | `66,166` (`178.4MB`) | **`106,435`** (`108.2MB`) | **1.24×** | `0.77×` |
+| **URL + Headers 1w** (`-t2 -c64`) | `30,994 req/s` (`1.81/9.27ms`, `24.2MB`) | `14,396` (`41.9MB`) | **`38,370`** (`26.2MB`) | **2.15×** | **0.81×** |
+| **URL + Headers 4w** (`-t2 -c64`) | `53,604 req/s` (`0.84/9.84ms`, `74.1MB`) | `56,070` (`177.7MB`) | **`88,869`** (`119.7MB`) | `0.96×` | `0.60×` |
+| **POST JSON echo 1w** (`-t2 -c64`) | `28,950 req/s` (`1.98/9.06ms`, `18.3MB`) | `12,526` (`41.3MB`) | **`30,846`** (`38.2MB`) | **2.31×** | **0.94×** |
+| **POST JSON echo 4w** (`-t2 -c64`) | `48,601 req/s` (`0.97/12.37ms`, `52.8MB`) | `51,751` (`175.0MB`) | **`84,790`** (`157.1MB`) | `0.94×` | `0.57×` |
+| **`Connection: close` 4w** (`-t2 -c64`) | `22,693 req/s` (`1.06/8.48ms`, `24.1MB`, 0 err) | `7,511` (`185.6MB`) | `27,684` (`100.9MB`, 111k err) | **3.02×** | `0.82×` |
+
+> **Key wins over PR #16:** `JSON 1w` jumped `27,732 → 59,617 req/s` (**2.15×**, RSS halved `23.8 → 12.7 MB`), `JSON 4w` jumped `48,245 → 82,326 req/s` (**1.71×**, RSS dropped **`63.6 → 18.2 MB`, −71%**), `URL + Headers 1w` jumped `11,825 → 30,994 req/s` (**2.62×**), and `POST JSON 1w` jumped `16,012 → 28,950 req/s` (**1.81×**).
+
+### Run C — PR #16 `perf/zia-optimizations` (lazy headers, flat `Response`, sync fast path, `PreparedModule`, `ClassAlloc`, `Tier::Bytecode`)
 
 | Server | Throughput | Ratio vs Node (1w) | Latency (p50 / p99) |
 | :--- | :--- | :--- | :--- |

@@ -35,107 +35,176 @@
   }
 
   function decodeQueryComponent(value) {
-    return decodeURIComponent(String(value).replace(/\+/g, " "));
+    if (value.indexOf("%") === -1 && value.indexOf("+") === -1) {
+      return value;
+    }
+    return decodeURIComponent(value.replace(/\+/g, " "));
+  }
+
+  function scanQueryGet(raw, target) {
+    if (raw.length === 0) return null;
+    let start = raw.charCodeAt(0) === 63 ? 1 : 0;
+    const len = raw.length;
+    while (start < len) {
+      let amp = raw.indexOf("&", start);
+      if (amp === -1) amp = len;
+      if (amp > start) {
+        const eq = raw.indexOf("=", start);
+        if (eq === -1 || eq >= amp) {
+          const k = decodeQueryComponent(raw.slice(start, amp));
+          if (k === target) return "";
+        } else {
+          const k = decodeQueryComponent(raw.slice(start, eq));
+          if (k === target) {
+            return decodeQueryComponent(raw.slice(eq + 1, amp));
+          }
+        }
+      }
+      start = amp + 1;
+    }
+    return null;
+  }
+
+  function parseQueryPairs(raw) {
+    const pairs = [];
+    if (raw.length === 0) return pairs;
+    let start = raw.charCodeAt(0) === 63 ? 1 : 0;
+    const len = raw.length;
+    while (start < len) {
+      let amp = raw.indexOf("&", start);
+      if (amp === -1) amp = len;
+      if (amp > start) {
+        const eq = raw.indexOf("=", start);
+        if (eq === -1 || eq >= amp) {
+          pairs.push([decodeQueryComponent(raw.slice(start, amp)), ""]);
+        } else {
+          pairs.push([
+            decodeQueryComponent(raw.slice(start, eq)),
+            decodeQueryComponent(raw.slice(eq + 1, amp)),
+          ]);
+        }
+      }
+      start = amp + 1;
+    }
+    return pairs;
   }
 
   class URLSearchParams {
-    constructor(init = "", onChange = null) {
-      this._pairs = [];
+    constructor(init = "", onChange = null, owner = null) {
       this._onChange = onChange;
-
+      this._owner = owner;
+      if (typeof init === "string") {
+        this._raw = init;
+        this._pairs = null;
+        return;
+      }
+      this._raw = null;
+      this._pairs = [];
       if (init instanceof URLSearchParams) {
-        for (const [k, v] of init._pairs) {
-          this._pairs.push([k, v]);
+        const src = init._ensurePairs();
+        for (let i = 0; i < src.length; i++) {
+          this._pairs.push([src[i][0], src[i][1]]);
         }
       } else if (Array.isArray(init)) {
-        for (const entry of init) {
+        for (let i = 0; i < init.length; i++) {
+          const entry = init[i];
           if (!Array.isArray(entry) || entry.length !== 2) {
             throw new TypeError("URLSearchParams sequence entry must have 2 elements");
           }
           this._pairs.push([String(entry[0]), String(entry[1])]);
         }
       } else if (init && typeof init === "object") {
-        for (const key of Object.keys(init)) {
+        const keys = Object.keys(init);
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
           this._pairs.push([String(key), String(init[key])]);
         }
       } else {
-        let query = String(init);
-        if (query.startsWith("?")) {
-          query = query.slice(1);
-        }
-        if (query.length > 0) {
-          for (const part of query.split("&")) {
-            if (!part) continue;
-            const eq = part.indexOf("=");
-            if (eq === -1) {
-              this._pairs.push([decodeQueryComponent(part), ""]);
-            } else {
-              this._pairs.push([
-                decodeQueryComponent(part.slice(0, eq)),
-                decodeQueryComponent(part.slice(eq + 1)),
-              ]);
-            }
-          }
-        }
+        this._raw = String(init);
+        this._pairs = null;
       }
     }
 
+    _ensurePairs() {
+      if (this._pairs === null) {
+        this._pairs = parseQueryPairs(this._raw || "");
+        this._raw = null;
+      }
+      return this._pairs;
+    }
+
     _notify() {
-      if (this._onChange) {
+      if (this._onChange !== null) {
         this._onChange(this.toString());
+      } else if (this._owner !== null) {
+        this._owner._syncSearch(this.toString());
       }
     }
 
     get size() {
-      return this._pairs.length;
+      return this._ensurePairs().length;
     }
 
     append(name, value) {
-      this._pairs.push([String(name), String(value)]);
+      this._ensurePairs().push([String(name), String(value)]);
       this._notify();
     }
 
     delete(name) {
       const target = String(name);
-      this._pairs = this._pairs.filter(([k]) => k !== target);
+      this._pairs = this._ensurePairs().filter(([k]) => k !== target);
       this._notify();
     }
 
     get(name) {
       const target = String(name);
-      for (const [k, v] of this._pairs) {
-        if (k === target) return v;
+      if (this._pairs === null) {
+        return scanQueryGet(this._raw || "", target);
+      }
+      const pairs = this._pairs;
+      for (let i = 0; i < pairs.length; i++) {
+        if (pairs[i][0] === target) return pairs[i][1];
       }
       return null;
     }
 
     getAll(name) {
       const target = String(name);
+      const pairs = this._ensurePairs();
       const out = [];
-      for (const [k, v] of this._pairs) {
-        if (k === target) out.push(v);
+      for (let i = 0; i < pairs.length; i++) {
+        if (pairs[i][0] === target) out.push(pairs[i][1]);
       }
       return out;
     }
 
     has(name) {
       const target = String(name);
-      return this._pairs.some(([k]) => k === target);
+      if (this._pairs === null) {
+        return scanQueryGet(this._raw || "", target) !== null;
+      }
+      const pairs = this._pairs;
+      for (let i = 0; i < pairs.length; i++) {
+        if (pairs[i][0] === target) return true;
+      }
+      return false;
     }
 
     set(name, value) {
       const target = String(name);
       const val = String(value);
+      const pairs = this._ensurePairs();
       let replaced = false;
       const next = [];
-      for (const [k, v] of this._pairs) {
-        if (k === target) {
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        if (pair[0] === target) {
           if (!replaced) {
             next.push([target, val]);
             replaced = true;
           }
         } else {
-          next.push([k, v]);
+          next.push(pair);
         }
       }
       if (!replaced) {
@@ -146,25 +215,26 @@
     }
 
     sort() {
-      this._pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      this._ensurePairs().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
       this._notify();
     }
 
     entries() {
-      return this._pairs.map(([k, v]) => [k, v])[Symbol.iterator]();
+      return this._ensurePairs().map(([k, v]) => [k, v])[Symbol.iterator]();
     }
 
     keys() {
-      return this._pairs.map(([k]) => k)[Symbol.iterator]();
+      return this._ensurePairs().map(([k]) => k)[Symbol.iterator]();
     }
 
     values() {
-      return this._pairs.map(([, v]) => v)[Symbol.iterator]();
+      return this._ensurePairs().map(([, v]) => v)[Symbol.iterator]();
     }
 
     forEach(callback, thisArg) {
-      for (const [k, v] of this._pairs) {
-        callback.call(thisArg, v, k, this);
+      const pairs = this._ensurePairs();
+      for (let i = 0; i < pairs.length; i++) {
+        callback.call(thisArg, pairs[i][1], pairs[i][0], this);
       }
     }
 
@@ -173,34 +243,92 @@
     }
 
     toString() {
-      return this._pairs
-        .map(([k, v]) => `${encodeQueryComponent(k)}=${encodeQueryComponent(v)}`)
-        .join("&");
+      const pairs = this._ensurePairs();
+      return pairs.map(([k, v]) => `${encodeQueryComponent(k)}=${encodeQueryComponent(v)}`).join("&");
     }
+  }
+
+  function tryFastParseHttpUrl(s) {
+    if (
+      !s.startsWith("http://") ||
+      s.indexOf("@") !== -1 ||
+      s.indexOf("#") !== -1 ||
+      s.indexOf("%") !== -1 ||
+      s.indexOf("\\") !== -1
+    ) {
+      return null;
+    }
+    const len = s.length;
+    let slash = s.indexOf("/", 7);
+    let q = s.indexOf("?", 7);
+    if (slash === -1 || (q !== -1 && q < slash)) {
+      return null;
+    }
+    const hostEnd = slash === -1 ? len : slash;
+    const host = s.slice(7, hostEnd);
+    if (host.length === 0 || host !== host.toLowerCase()) {
+      return null;
+    }
+    let hostname = host;
+    let port = "";
+    const colon = host.indexOf(":");
+    if (colon !== -1) {
+      if (host.indexOf(":", colon + 1) !== -1) return null;
+      hostname = host.slice(0, colon);
+      port = host.slice(colon + 1);
+      if (hostname.length === 0 || port.length === 0) return null;
+      for (let i = 0; i < port.length; i++) {
+        const c = port.charCodeAt(i);
+        if (c < 48 || c > 57) return null;
+      }
+      if (Number(port) > 65535) return null;
+      if (port === "80") return null;
+    }
+    const pathname = q === -1 ? s.slice(slash) : s.slice(slash, q);
+    if (pathname.indexOf("..") !== -1 || pathname.indexOf("/.") !== -1) {
+      return null;
+    }
+    const search = q === -1 ? "" : s.slice(q);
+    return [s, `http://${host}`, "http:", "", "", host, hostname, port, pathname, search, ""];
   }
 
   class URL {
     constructor(input, base) {
-      const parsed =
-        base === undefined ? urlParse(String(input)) : urlParse(String(input), String(base));
-      this.href = parsed.href;
-      this.origin = parsed.origin;
-      this.protocol = parsed.protocol;
-      this.username = parsed.username;
-      this.password = parsed.password;
-      this.host = parsed.host;
-      this.hostname = parsed.hostname;
-      this.port = parsed.port;
-      this.pathname = parsed.pathname;
-      this.search = parsed.search;
-      this.hash = parsed.hash;
-      this.searchParams = new URLSearchParams(parsed.search, (qs) => {
-        this.search = qs ? `?${qs}` : "";
-        const updated = urlParse(
-          `${this.protocol}//${this.username}${this.password ? ":" + this.password : ""}${this.username || this.password ? "@" : ""}${this.host}${this.pathname}${this.search}${this.hash}`
-        );
-        this.href = updated.href;
-      });
+      const raw = String(input);
+      let p = null;
+      if (base === undefined) {
+        p = tryFastParseHttpUrl(raw);
+      }
+      if (p === null) {
+        p = base === undefined ? urlParse(raw) : urlParse(raw, String(base));
+      }
+      this.href = p[0];
+      this.origin = p[1];
+      this.protocol = p[2];
+      this.username = p[3];
+      this.password = p[4];
+      this.host = p[5];
+      this.hostname = p[6];
+      this.port = p[7];
+      this.pathname = p[8];
+      this.search = p[9];
+      this.hash = p[10];
+      this._searchParams = null;
+    }
+
+    _syncSearch(qs) {
+      this.search = qs ? `?${qs}` : "";
+      const updated = urlParse(
+        `${this.protocol}//${this.username}${this.password ? ":" + this.password : ""}${this.username || this.password ? "@" : ""}${this.host}${this.pathname}${this.search}${this.hash}`
+      );
+      this.href = updated[0];
+    }
+
+    get searchParams() {
+      if (this._searchParams === null) {
+        this._searchParams = new URLSearchParams(this.search, null, this);
+      }
+      return this._searchParams;
     }
 
     toString() {
@@ -212,32 +340,77 @@
     }
   }
 
+  function scanFlatGet(flat, key) {
+    if (flat === null) return null;
+    let found = null;
+    for (let i = 0; i < flat.length; i += 2) {
+      if (flat[i] === key) {
+        found = found === null ? flat[i + 1] : `${found}, ${flat[i + 1]}`;
+      }
+    }
+    return found;
+  }
+
+  function scanFlatHas(flat, key) {
+    if (flat === null) return false;
+    for (let i = 0; i < flat.length; i += 2) {
+      if (flat[i] === key) return true;
+    }
+    return false;
+  }
+
   class Headers {
-    constructor(init) {
+    constructor(init, _internalFlat) {
+      if (init === INTERNAL_FLAT_HEADERS) {
+        this._map = null;
+        this._setCookies = null;
+        this._rawFlat = _internalFlat;
+        return;
+      }
       this._map = new Map();
       this._setCookies = null;
+      this._rawFlat = null;
       if (init instanceof Headers) {
-        for (const [k, v] of init._map.entries()) {
+        const src = init._hydrate();
+        for (const [k, v] of src.entries()) {
           this._map.set(k, v);
         }
         if (init._setCookies !== null && init._setCookies.length > 0) {
           this._setCookies = init._setCookies.slice();
         }
       } else if (Array.isArray(init)) {
-        for (const pair of init) {
+        for (let i = 0; i < init.length; i++) {
+          const pair = init[i];
           if (!Array.isArray(pair) || pair.length !== 2) {
             throw new TypeError("Headers sequence entry must have 2 elements");
           }
           this.append(pair[0], pair[1]);
         }
       } else if (init && typeof init === "object") {
-        for (const key of Object.keys(init)) {
+        const keys = Object.keys(init);
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
           this.append(key, init[key]);
         }
       }
     }
 
+    _hydrate() {
+      if (this._map === null) {
+        this._map = new Map();
+        const flat = this._rawFlat;
+        this._rawFlat = null;
+        if (flat !== null) {
+          for (let i = 0; i < flat.length; i += 2) {
+            this.append(flat[i], flat[i + 1]);
+          }
+        }
+      }
+      return this._map;
+    }
+
     append(name, value) {
+      const map = this._hydrate();
       const key = String(name).toLowerCase();
       const val = String(value);
       if (key === "set-cookie") {
@@ -248,24 +421,28 @@
         }
         return;
       }
-      if (this._map.has(key)) {
-        this._map.set(key, `${this._map.get(key)}, ${val}`);
+      if (map.has(key)) {
+        map.set(key, `${map.get(key)}, ${val}`);
       } else {
-        this._map.set(key, val);
+        map.set(key, val);
       }
     }
 
     delete(name) {
+      const map = this._hydrate();
       const key = String(name).toLowerCase();
       if (key === "set-cookie") {
         this._setCookies = null;
         return;
       }
-      this._map.delete(key);
+      map.delete(key);
     }
 
     get(name) {
       const key = String(name).toLowerCase();
+      if (this._map === null) {
+        return scanFlatGet(this._rawFlat, key);
+      }
       if (key === "set-cookie") {
         return this._setCookies !== null && this._setCookies.length > 0
           ? this._setCookies.join(", ")
@@ -275,11 +452,15 @@
     }
 
     getSetCookie() {
+      this._hydrate();
       return this._setCookies !== null ? this._setCookies.slice() : [];
     }
 
     has(name) {
       const key = String(name).toLowerCase();
+      if (this._map === null) {
+        return scanFlatHas(this._rawFlat, key);
+      }
       if (key === "set-cookie") {
         return this._setCookies !== null && this._setCookies.length > 0;
       }
@@ -287,21 +468,23 @@
     }
 
     set(name, value) {
+      const map = this._hydrate();
       const key = String(name).toLowerCase();
       const val = String(value);
       if (key === "set-cookie") {
         this._setCookies = [val];
         return;
       }
-      this._map.set(key, val);
+      map.set(key, val);
     }
 
     entries() {
+      const map = this._hydrate();
       if (this._setCookies === null || this._setCookies.length === 0) {
-        return this._map.entries();
+        return map.entries();
       }
       const out = [];
-      for (const pair of this._map.entries()) {
+      for (const pair of map.entries()) {
         out.push(pair);
       }
       for (let i = 0; i < this._setCookies.length; i++) {
@@ -311,11 +494,12 @@
     }
 
     keys() {
+      const map = this._hydrate();
       if (this._setCookies === null || this._setCookies.length === 0) {
-        return this._map.keys();
+        return map.keys();
       }
       const out = [];
-      for (const k of this._map.keys()) {
+      for (const k of map.keys()) {
         out.push(k);
       }
       for (let i = 0; i < this._setCookies.length; i++) {
@@ -325,11 +509,12 @@
     }
 
     values() {
+      const map = this._hydrate();
       if (this._setCookies === null || this._setCookies.length === 0) {
-        return this._map.values();
+        return map.values();
       }
       const out = [];
-      for (const v of this._map.values()) {
+      for (const v of map.values()) {
         out.push(v);
       }
       for (let i = 0; i < this._setCookies.length; i++) {
@@ -339,7 +524,8 @@
     }
 
     forEach(callback, thisArg) {
-      for (const [k, v] of this._map.entries()) {
+      const map = this._hydrate();
+      for (const [k, v] of map.entries()) {
         callback.call(thisArg, v, k, this);
       }
       if (this._setCookies !== null) {
@@ -457,15 +643,9 @@
 
     get headers() {
       if (this._headers === null) {
-        const h = new Headers();
         const flat = this._flatHeaders;
-        if (flat !== null) {
-          for (let i = 0; i < flat.length; i += 2) {
-            h.append(flat[i], flat[i + 1]);
-          }
-          this._flatHeaders = null;
-        }
-        this._headers = h;
+        this._flatHeaders = null;
+        this._headers = new Headers(INTERNAL_FLAT_HEADERS, flat);
       }
       return this._headers;
     }
@@ -513,7 +693,17 @@
       });
     }
 
-    static json(data, init = {}) {
+    static json(data, init) {
+      const hasHeaders =
+        init !== undefined &&
+        init !== null &&
+        init.headers !== undefined &&
+        init.headers !== null;
+      if (!hasHeaders) {
+        const res = new Response(JSON.stringify(data), init);
+        res._flatHeaders = ["content-type", "application/json"];
+        return res;
+      }
       const headers = new Headers(init.headers);
       if (!headers.has("content-type")) {
         headers.set("content-type", "application/json");
@@ -532,7 +722,7 @@
       const parsed = urlParse(String(url));
       return new Response(null, {
         status,
-        headers: { location: parsed.href },
+        headers: { location: parsed[0] },
       });
     }
   }
@@ -559,7 +749,7 @@
 
       const isReq = input instanceof Request;
       const rawUrl = isReq ? input.url : input instanceof URL ? input.href : String(input);
-      this.url = urlParse(rawUrl).href;
+      this.url = urlParse(rawUrl)[0];
 
       const method = init.method !== undefined ? init.method : isReq ? input.method : "GET";
       this.method = String(method).toUpperCase();
@@ -597,18 +787,12 @@
         } else if (this._rawFlatHeaders !== undefined) {
           flat = this._rawFlatHeaders;
           this._rawFlatHeaders = undefined;
-        }
-        const h = new Headers();
-        if (flat !== null) {
-          for (let i = 0; i < flat.length; i += 2) {
-            h.append(flat[i], flat[i + 1]);
-          }
         } else if (this._rawHeaders !== undefined) {
           this._headers = new Headers(this._rawHeaders);
           this._rawHeaders = undefined;
           return this._headers;
         }
-        this._headers = h;
+        this._headers = new Headers(INTERNAL_FLAT_HEADERS, flat);
       }
       return this._headers;
     }
@@ -639,6 +823,7 @@
   }
 
   const INTERNAL_INCOMING = Symbol("zia.incoming");
+  const INTERNAL_FLAT_HEADERS = Symbol("zia.flatHeaders");
   Request._fromIncoming = function (url, method, reqId, body) {
     return new Request(INTERNAL_INCOMING, url, method, reqId, body);
   };
