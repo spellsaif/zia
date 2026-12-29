@@ -12,8 +12,8 @@ use zia_core::{
     bind_reuseport_listener, cancel_timer, close_http_server, create_deferred,
     load_tls_acceptor_from_paths, normalize_tls_domain, reply_http_request, schedule_timer,
     spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file,
-    start_http_server, ConsoleState, Ctx, HttpRequestId, HttpResponse, Permissions, Runtime,
-    ServerId, TimerId, Value,
+    start_http_server, take_http_request_headers, ConsoleState, Ctx, HttpRequestId, HttpResponse,
+    Permissions, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
@@ -46,6 +46,7 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaUrlParse", 2, zia_url_parse);
     rt.define_global("__ziaUtf8Encode", 1, zia_utf8_encode);
     rt.define_global("__ziaUtf8Decode", 1, zia_utf8_decode);
+    rt.define_global("__ziaHttpRequestHeaders", 1, zia_http_request_headers);
     rt.eval_bootstrap(include_str!("web_http.js"))
         .expect("web_http.js bootstrap must execute cleanly");
 
@@ -61,6 +62,43 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaFetch", 4, zia_fetch);
     rt.eval_bootstrap(include_str!("fetch.js"))
         .expect("fetch.js bootstrap must execute cleanly");
+
+    rt.define_global("__ziaWorkerInfo", 0, zia_worker_info);
+    rt.define_global("__ziaKvGet", 1, zia_kv_get);
+    rt.define_global("__ziaKvSet", 3, zia_kv_set);
+    rt.define_global("__ziaKvDelete", 1, zia_kv_delete);
+    rt.define_global("__ziaKvHas", 1, zia_kv_has);
+    rt.define_global("__ziaKvClear", 0, zia_kv_clear);
+    rt.define_global("__ziaKvIncr", 2, zia_kv_incr);
+    rt.eval_bootstrap(
+        r#"(() => {
+            const info = globalThis.__ziaWorkerInfo();
+            const kvGet = globalThis.__ziaKvGet;
+            const kvSet = globalThis.__ziaKvSet;
+            const kvDelete = globalThis.__ziaKvDelete;
+            const kvHas = globalThis.__ziaKvHas;
+            const kvClear = globalThis.__ziaKvClear;
+            const kvIncr = globalThis.__ziaKvIncr;
+            delete globalThis.__ziaWorkerInfo;
+            delete globalThis.__ziaKvGet;
+            delete globalThis.__ziaKvSet;
+            delete globalThis.__ziaKvDelete;
+            delete globalThis.__ziaKvHas;
+            delete globalThis.__ziaKvClear;
+            delete globalThis.__ziaKvIncr;
+            globalThis.Zia.workerId = info.id;
+            globalThis.Zia.workerCount = info.count;
+            globalThis.Zia.kv = {
+                get: (key) => kvGet(key),
+                set: (key, value, opts) => kvSet(key, value, opts),
+                delete: (key) => kvDelete(key),
+                has: (key) => kvHas(key),
+                clear: () => kvClear(),
+                incr: (key, delta = 1) => kvIncr(key, delta),
+            };
+        })();"#,
+    )
+    .expect("worker/kv bootstrap must execute cleanly");
 }
 
 /// Phase 1 coercion: convert all JS arguments to plain Rust text before borrowing host state.
@@ -407,26 +445,30 @@ fn zia_http_reply(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
 
     let mut headers = Vec::new();
     if let Some(header_arr) = args.get(3) {
-        let len = ctx
-            .member_get(header_arr, "length")
-            .ok()
-            .and_then(|v| ctx.coerce_number(&v).ok())
-            .unwrap_or(0.0) as usize;
-        for i in 0..len {
-            if let Ok(pair) = ctx.member_get_index(header_arr, i) {
+        if !matches!(header_arr, Value::Null | Value::Undefined) {
+            let len = ctx
+                .member_get(header_arr, "length")
+                .ok()
+                .and_then(|v| ctx.coerce_number(&v).ok())
+                .unwrap_or(0.0) as usize;
+            let mut i = 0;
+            while i + 1 < len {
                 if let (Ok(k), Ok(v)) = (
-                    ctx.member_get_index(&pair, 0),
-                    ctx.member_get_index(&pair, 1),
+                    ctx.member_get_index(header_arr, i),
+                    ctx.member_get_index(header_arr, i + 1),
                 ) {
                     if let (Ok(ks), Ok(vs)) = (ctx.coerce_string(&k), ctx.coerce_string(&v)) {
                         headers.push((ks.to_string(), vs.to_string()));
                     }
                 }
+                i += 2;
             }
         }
     }
 
     let body = match args.get(4) {
+        Some(Value::Str(s)) => s.as_bytes().to_vec(),
+        Some(Value::Null | Value::Undefined) | None => Vec::new(),
         Some(v) => {
             if let Some(bytes) = ctx.uint8array_bytes(v) {
                 bytes.into_owned()
@@ -434,7 +476,6 @@ fn zia_http_reply(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
                 ctx.typed_array_bytes(v).unwrap_or_default()
             }
         }
-        None => Vec::new(),
     };
 
     reply_http_request(
@@ -448,6 +489,19 @@ fn zia_http_reply(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
         },
     );
     Ok(Value::Undefined)
+}
+
+fn zia_http_request_headers(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let request_id = ctx.coerce_number(args.first().unwrap_or(&Value::Num(0.0)))? as HttpRequestId;
+    let Some(headers) = take_http_request_headers(ctx, request_id) else {
+        return Ok(Value::Null);
+    };
+    let mut items = Vec::with_capacity(headers.len() * 2);
+    for (k, v) in headers {
+        items.push(Value::Str(k.into()));
+        items.push(Value::Str(v.into()));
+    }
+    Ok(ctx.make_array(items))
 }
 
 fn zia_http_fail(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -562,4 +616,98 @@ fn zia_fetch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         tls_domain,
     );
     Ok(promise)
+}
+
+fn zia_worker_info(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let info = ctx
+        .op_state()
+        .get::<WorkerInfo>()
+        .copied()
+        .unwrap_or_default();
+    let obj = Value::Obj(ctx.new_object());
+    ctx.member_set(&obj, "id", Value::Num(info.id as f64))?;
+    ctx.member_set(&obj, "count", Value::Num(info.count as f64))?;
+    Ok(obj)
+}
+
+fn zia_kv_get(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let key = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    let val = ctx
+        .op_state()
+        .get::<SharedKv>()
+        .and_then(|kv| kv.get(key.as_ref()));
+    Ok(match val {
+        Some(s) => Value::from_string(s),
+        None => Value::Null,
+    })
+}
+
+fn zia_kv_set(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let key = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    let val = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let ttl = match args.get(2) {
+        Some(opts) if !matches!(opts, Value::Undefined | Value::Null) => {
+            let raw = ctx.member_get(opts, "ttlMs")?;
+            if matches!(raw, Value::Undefined | Value::Null) {
+                None
+            } else {
+                let ms = ctx.coerce_number(&raw)?;
+                if ms.is_finite() && ms > 0.0 {
+                    Some(Duration::from_millis(ms.min(MAX_TIMER_DELAY_MS) as u64))
+                } else {
+                    Some(Duration::ZERO)
+                }
+            }
+        }
+        _ => None,
+    };
+    let stored = ctx
+        .op_state()
+        .get::<SharedKv>()
+        .is_some_and(|kv| kv.set(key.to_string(), val.to_string(), ttl));
+    Ok(Value::Bool(stored))
+}
+
+fn zia_kv_delete(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let key = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    let removed = ctx
+        .op_state()
+        .get::<SharedKv>()
+        .is_some_and(|kv| kv.delete(key.as_ref()));
+    Ok(Value::Bool(removed))
+}
+
+fn zia_kv_has(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let key = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    let present = ctx
+        .op_state()
+        .get::<SharedKv>()
+        .is_some_and(|kv| kv.has(key.as_ref()));
+    Ok(Value::Bool(present))
+}
+
+fn zia_kv_clear(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    if let Some(kv) = ctx.op_state().get::<SharedKv>() {
+        kv.clear();
+    }
+    Ok(Value::Undefined)
+}
+
+fn zia_kv_incr(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let key = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    let delta_num = match args.get(1) {
+        Some(v) if !matches!(v, Value::Undefined) => ctx.coerce_number(v)?,
+        _ => 1.0,
+    };
+    let delta = if delta_num.is_finite() {
+        delta_num.trunc() as i64
+    } else {
+        0
+    };
+    let next = ctx
+        .op_state()
+        .get::<SharedKv>()
+        .map(|kv| kv.incr(key.to_string(), delta))
+        .unwrap_or(delta);
+    Ok(Value::Num(next as f64))
 }

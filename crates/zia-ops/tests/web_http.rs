@@ -248,3 +248,38 @@ fn text_encoder_and_decoder_roundtrip_utf8() {
         vec![format!("true {expected_len}"), "Zia नमस्ते 🚀".to_string()]
     );
 }
+
+#[test]
+fn response_snapshots_headers_and_merges_mixed_case_duplicates() {
+    let (mut rt, out) = new_test_runtime();
+
+    rt.eval_script(
+        r#"
+        const raw = { "X-Custom": "one", "x-custom": "two" };
+        const res = new Response("ok", { headers: raw });
+        raw["X-Custom"] = "mutated";
+        console.log(res.headers.get("x-custom"));
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(out.stdout(), vec!["one, two"]);
+}
+
+#[test]
+fn shared_kv_supports_ttl_expiration() {
+    let (mut rt, out) = new_test_runtime();
+
+    rt.eval_script(
+        r#"
+        Zia.kv.set("temp", "alive", { ttlMs: 30 });
+        console.log("before:" + Zia.kv.get("temp"));
+        setTimeout(() => {
+            console.log("after:" + Zia.kv.get("temp"));
+        }, 60);
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(out.stdout(), vec!["before:alive", "after:null"]);
+}

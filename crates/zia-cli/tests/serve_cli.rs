@@ -102,3 +102,82 @@ fn cli_serve_spawns_workers_and_serves_concurrent_http_requests() {
     let _ = child.wait();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_serve_exposes_worker_info_and_shared_kv() {
+    let port = free_port();
+    let dir = unique_temp_dir("shared-kv");
+    let script = dir.join("server.ts");
+    fs::write(
+        &script,
+        format!(
+            r#"
+            if (Zia.workerId === 0) {{
+                Zia.kv.set("greeting", "hello");
+            }}
+            const srv = Zia.serve({{ hostname: "127.0.0.1", port: {port} }}, () => {{
+                const hits = Zia.kv.incr("hits");
+                return Response.json({{
+                    workerId: Zia.workerId,
+                    workerCount: Zia.workerCount,
+                    hits,
+                    greeting: Zia.kv.get("greeting"),
+                }});
+            }});
+            if (Zia.workerId === 0) {{
+                console.log("READY:" + srv.port);
+            }}
+            "#
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(zia_bin())
+        .args(["serve", "--workers=2", script.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zia serve");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read READY line");
+    assert_eq!(line.trim(), format!("READY:{port}"));
+
+    std::thread::sleep(Duration::from_millis(50));
+
+    let mut seen_hits = Vec::new();
+    for _ in 0..10 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).unwrap();
+        let resp = String::from_utf8_lossy(&buf).into_owned();
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "unexpected resp: {resp:?}"
+        );
+        assert!(
+            resp.contains(r#""workerCount":2"#),
+            "missing workerCount: {resp:?}"
+        );
+        assert!(
+            resp.contains(r#""greeting":"hello""#),
+            "missing shared kv: {resp:?}"
+        );
+        let body = resp.split("\r\n\r\n").nth(1).unwrap();
+        let hits_part = body.split(r#""hits":"#).nth(1).unwrap();
+        let hits_num: u64 = hits_part.split(',').next().unwrap().parse().unwrap();
+        seen_hits.push(hits_num);
+    }
+
+    seen_hits.sort_unstable();
+    assert_eq!(seen_hits, (1..=10).collect::<Vec<_>>());
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
