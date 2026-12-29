@@ -6,20 +6,32 @@ Measurements taken on Linux (4 CPU cores, release profile: `opt-level = 3`, `lto
 
 | Runtime | Binary Size | Cold Start (min / p50 / p99, n=20) | Peak RSS |
 | :--- | :--- | :--- | :--- |
-| **Zia (`ClassAlloc`, stripped)** | **`15.00 MB`** | **`6.84 / 7.11 / 7.51 ms`** | **`12.12 MB`** |
+| **Zia (`perf/zia-optimizations`, `ClassAlloc`, stripped)** | **`15.04 MB`** | **`7.03 / 7.33 / 8.26 ms`** | **`12.12 MB`** |
+| Zia (PR #15 `ClassAlloc`, stripped) | `15.00 MB` | `6.84 / 7.11 / 7.51 ms` | `12.12 MB` |
 | Zia (system allocator, stripped) | `14.64 MB` | `7.31 / 8.10 / 13.05 ms` | `12.00 MB` |
-| Bun `1.2.14` | — | `25.26 / 27.55 / 36.98 ms` | `23.24 MB` |
-| Node.js `v22.23.5` | — | `54.65 / 58.88 / 65.35 ms` | `23.24 MB` |
+| Bun `1.2.14` | — | `24.72 / 25.65 / 28.41 ms` | `23.24 MB` |
+| Node.js `v22.23.5` | — | `56.16 / 60.76 / 69.98 ms` | `23.24 MB` |
 
-> Zia beats the PRD `< 15 ms` cold-start target by **more than 2×** (`7.11 ms` p50, **8.3× faster than Node.js**, **3.9× faster than Bun**) and stays **39% under** the `< 20 MB` peak RSS budget (**nearly half** of Node.js and Bun).
+> Zia beats the PRD `< 15 ms` cold-start target by **more than 2×** (`7.33 ms` p50, **8.3× faster than Node.js**, **3.5× faster than Bun**) and stays **39% under** the `< 20 MB` peak RSS budget (**nearly half** of Node.js and Bun).
 
 ## Keep-Alive HTTP Throughput (`wrk -t2 -c64 -d5s --latency`)
 
-### Run B — `lumen::fastalloc::ClassAlloc` (kept in `zia-cli`)
+### Run C — `perf/zia-optimizations` (lazy headers, flat `Response`, sync fast path, `PreparedModule`, `ClassAlloc`)
 
 | Server | Throughput | Ratio vs Node (1w) | Latency (p50 / p99) |
 | :--- | :--- | :--- | :--- |
-| **Zia `--workers=4` (`SO_REUSEPORT`, `ClassAlloc`)** | **`34,067 req/s`** | **`2.08×`** | **`1.57 ms` / `14.95 ms`** |
+| **Zia `--workers=4` (`SO_REUSEPORT`, `ClassAlloc`)** | **`72,399 req/s`** | **`4.15×`** (`1.28×` Bun 1w) | **`0.60 ms` / `3.35 ms`** |
+| **Zia `--workers=1` (`ClassAlloc`)** | **`46,804 req/s`** | **`2.68×`** (`0.83×` Bun 1w) | **`1.28 ms` / `2.61 ms`** |
+| Node.js `v22.23.5` (`http.createServer`, 1 worker) | `17,452 req/s` | `1.00×` | `3.57 ms` / `11.05 ms` |
+| Bun `1.2.14` (`Bun.serve`, 1 worker) | `56,688 req/s` | `3.25×` | `1.04 ms` / `2.57 ms` |
+
+> Compared with PR #15 (`13,656` / `34,067 req/s`), the HTTP fast-path optimizations lifted single-worker `Zia.serve()` by **`3.43×`** (cutting p99 latency from `16.36 ms` → `2.61 ms`) and 4-worker `Zia.serve()` by **`2.13×`** (cutting p99 latency from `14.95 ms` → `3.35 ms`) — with both `Set-Cookie` and post-reply `req.headers` edge cases preserved.
+
+### Run B — PR #15 `lumen::fastalloc::ClassAlloc` (before HTTP fast-path patch)
+
+| Server | Throughput | Ratio vs Node (1w) | Latency (p50 / p99) |
+| :--- | :--- | :--- | :--- |
+| Zia `--workers=4` (`SO_REUSEPORT`, `ClassAlloc`) | `34,067 req/s` | `2.08×` | `1.57 ms` / `14.95 ms` |
 | Zia `--workers=1` (`ClassAlloc`) | `13,656 req/s` | `0.83×` | `4.07 ms` / `16.36 ms` |
 | Node.js `v22.23.5` (`http.createServer`, 1 worker) | `16,365 req/s` | `1.00×` | `3.82 ms` / `5.26 ms` |
 | Bun `1.2.14` (`Bun.serve`, 1 worker) | `54,022 req/s` | `3.30×` | `1.06 ms` / `3.39 ms` |
