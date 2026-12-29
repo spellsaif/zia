@@ -868,7 +868,7 @@ pub fn host_value_to_js(ctx: &mut Ctx, value: HostValue) -> Result<Value, Value>
         HostValue::Bool(b) => Ok(Value::Bool(b)),
         HostValue::Num(n) => Ok(Value::Num(n)),
         HostValue::Str(s) => Ok(Value::Str(s.into())),
-        HostValue::Bytes(bytes) => ctx.make_uint8array(&bytes),
+        HostValue::Bytes(bytes) => ctx.make_owned_uint8array(bytes),
         HostValue::Object(fields) => {
             let obj = Value::Obj(ctx.new_object());
             for (key, field_val) in fields {

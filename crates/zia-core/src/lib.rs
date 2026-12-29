@@ -715,7 +715,7 @@ impl Runtime {
                 let body_val = if request.body.is_empty() {
                     Value::Null
                 } else {
-                    match self.engine.ctx().make_uint8array(&request.body) {
+                    match self.engine.ctx().make_owned_uint8array(request.body) {
                         Ok(arr) => arr,
                         Err(_) => Value::Null,
                     }
