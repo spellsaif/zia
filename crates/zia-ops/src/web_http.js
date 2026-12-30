@@ -587,12 +587,62 @@
     return null;
   }
 
+  const INTERNAL_BODY_OWNER = Symbol("zia.bodyOwner");
+
+  function makeBodyStream(owner) {
+    let locked = false;
+    return {
+      [INTERNAL_BODY_OWNER]: owner,
+      get locked() {
+        return locked;
+      },
+      getReader() {
+        if (locked) {
+          throw new TypeError("Body stream is already locked");
+        }
+        locked = true;
+        let done = false;
+        return {
+          async read() {
+            if (done) {
+              return { value: undefined, done: true };
+            }
+            done = true;
+            owner.bodyUsed = true;
+            const bytes = owner._ensureBytes();
+            return { value: new Uint8Array(bytes), done: false };
+          },
+          releaseLock() {
+            locked = false;
+          },
+          async cancel() {
+            done = true;
+          },
+        };
+      },
+      async cancel() {
+        locked = false;
+      },
+    };
+  }
+
   function bodyToBytes(body) {
     if (body === undefined || body === null) {
       return EMPTY_BYTES;
     }
+    if (typeof body === "object" && body[INTERNAL_BODY_OWNER]) {
+      return new Uint8Array(body[INTERNAL_BODY_OWNER]._ensureBytes());
+    }
     if (body instanceof Uint8Array) {
       return new Uint8Array(body);
+    }
+    if (body instanceof ArrayBuffer) {
+      return new Uint8Array(body.slice(0));
+    }
+    if (ArrayBuffer.isView(body)) {
+      return new Uint8Array(
+        new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+      );
     }
     if (body instanceof URLSearchParams) {
       return utf8Encode(body.toString());
@@ -638,6 +688,11 @@
         this._hasBody = true;
         this._strBody = body;
         this._bytes = null;
+      } else if (typeof body === "object" && body[INTERNAL_BODY_OWNER]) {
+        const owner = body[INTERNAL_BODY_OWNER];
+        this._hasBody = owner._hasBody;
+        this._strBody = owner._strBody !== undefined ? owner._strBody : null;
+        this._bytes = owner._bytes !== null ? new Uint8Array(owner._bytes) : null;
       } else {
         this._hasBody = true;
         this._strBody = null;
@@ -653,6 +708,13 @@
         this._headers = new Headers(INTERNAL_FLAT_HEADERS, flat);
       }
       return this._headers;
+    }
+
+    get body() {
+      if (!this._hasBody) {
+        return null;
+      }
+      return makeBodyStream(this);
     }
 
     _ensureBytes() {
@@ -812,6 +874,17 @@
     async text() {
       this.bodyUsed = true;
       return utf8Decode(this._bytes);
+    }
+
+    get body() {
+      if (!this._hasBody) {
+        return null;
+      }
+      return makeBodyStream(this);
+    }
+
+    _ensureBytes() {
+      return this._bytes;
     }
 
     async json() {

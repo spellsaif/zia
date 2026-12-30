@@ -435,3 +435,45 @@ fn response_headers_object_coerces_non_string_first_value() {
 
     assert_eq!(out.stdout(), vec!["42 true"]);
 }
+
+#[test]
+fn response_and_request_body_preserve_bytes_and_reader() {
+    let (mut rt, out) = new_test_runtime();
+
+    rt.eval_script(
+        r#"
+        (async () => {
+            const empty = new Response(null);
+            console.log("empty:" + (empty.body === null));
+
+            const orig = Response.json({ id: 42, ok: true }, { status: 201, headers: { "x-a": "1" } });
+            const wrapped = new Response(orig.body, orig);
+            console.log("wrapped:" + wrapped.status + ":" + wrapped.headers.get("content-type") + ":" + wrapped.headers.get("x-a") + ":" + await wrapped.text());
+
+            const reader = new Response("streamed").body.getReader();
+            const first = await reader.read();
+            const second = await reader.read();
+            console.log("reader:" + new TextDecoder().decode(first.value) + ":" + first.done + ":" + second.done);
+
+            const req = new Request("http://example.com/x", { method: "POST", body: "req-data" });
+            const req2 = new Request("http://example.com/y", { method: "POST", body: req.body });
+            console.log("req:" + await req2.text());
+
+            const ab = new TextEncoder().encode("ab-ok").buffer;
+            console.log("ab:" + await new Response(ab).text());
+        })();
+        "#,
+    )
+    .expect("Response/Request body test must succeed");
+
+    assert_eq!(
+        out.stdout(),
+        vec![
+            "empty:true",
+            r#"wrapped:201:application/json:1:{"id":42,"ok":true}"#,
+            "reader:streamed:false:true",
+            "req:req-data",
+            "ab:ab-ok",
+        ]
+    );
+}
