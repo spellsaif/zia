@@ -420,3 +420,18 @@ fn response_headers_object_reads_getters_once_and_skips_inherited() {
 
     assert_eq!(out.stdout(), vec!["calls:1 first, second null"]);
 }
+
+#[test]
+fn response_headers_object_coerces_non_string_first_value() {
+    let (mut rt, out) = new_test_runtime();
+
+    rt.eval_script(
+        r#"
+        const r = new Response("ok", { headers: { "X-Count": 42, "X-Flag": true } });
+        console.log(r.headers.get("x-count"), r.headers.get("x-flag"));
+        "#,
+    )
+    .expect("Response non-string header coercion test must succeed");
+
+    assert_eq!(out.stdout(), vec!["42 true"]);
+}

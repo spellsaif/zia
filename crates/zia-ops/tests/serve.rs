@@ -292,3 +292,86 @@ fn zia_serve_sends_separate_set_cookie_headers_even_after_reading_res_headers() 
         );
     }
 }
+
+#[test]
+fn zia_serve_handles_pipelined_keepalive_and_large_then_small_responses() {
+    use std::io::BufRead;
+    use std::time::Duration;
+
+    fn read_http_response(reader: &mut std::io::BufReader<TcpStream>) -> (String, Vec<u8>) {
+        let mut head = String::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read header line");
+            assert!(n > 0, "unexpected EOF while reading response headers");
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = v.trim().parse().expect("valid content-length");
+            }
+            head.push_str(&line);
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).expect("read exact body");
+        (head, body)
+    }
+
+    let (mut rt, rx) = runtime_with_ready_channel();
+    let client = thread::spawn(move || {
+        let port = rx.recv().expect("server port");
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+
+        // Two pipelined requests in a single write exercise cursor > 0 && cursor < pending.len().
+        let pipelined = concat!(
+            "GET /one HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+            "GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+        );
+        writer.write_all(pipelined.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let r1 = read_http_response(&mut reader);
+        let r2 = read_http_response(&mut reader);
+
+        // Tiny request after a >64 KiB response exercises wire buffer shrinking and slot reuse.
+        writer
+            .write_all(b"GET /after-big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        writer.flush().unwrap();
+        let r3 = read_http_response(&mut reader);
+        (r1, r2, r3)
+    });
+
+    rt.eval_script(
+        r#"
+        const bigBody = "A".repeat(70000);
+        const server = Zia.serve({ hostname: "127.0.0.1", port: 0 }, (req) => {
+            const path = new URL(req.url).pathname;
+            if (path === "/one") {
+                return new Response("first", { headers: { "X-Req": "1" } });
+            }
+            if (path === "/big") {
+                return new Response(bigBody, { headers: { "X-Req": "2" } });
+            }
+            setTimeout(() => server.close(), 5);
+            return new Response("tiny", { headers: { "X-Req": "3" } });
+        });
+        console.log("PORT:" + server.port);
+        "#,
+    )
+    .expect("server script should succeed");
+
+    let ((h1, b1), (h2, b2), (h3, b3)) = client.join().unwrap();
+    assert!(h1.to_ascii_lowercase().contains("x-req: 1\r\n"), "{h1:?}");
+    assert_eq!(b1, b"first");
+    assert!(h2.to_ascii_lowercase().contains("x-req: 2\r\n"), "{h2:?}");
+    assert_eq!(b2.len(), 70000);
+    assert!(b2.iter().all(|&b| b == b'A'));
+    assert!(h3.to_ascii_lowercase().contains("x-req: 3\r\n"), "{h3:?}");
+    assert_eq!(b3, b"tiny");
+}

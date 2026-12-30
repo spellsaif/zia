@@ -128,3 +128,48 @@ fn parse_http_response_content_length_and_chunked() {
 
     assert!(zia_core::parse_http_response(b"NOTHTTP\r\n\r\n").is_err());
 }
+
+#[test]
+fn serialize_response_into_reuses_buffer_without_stale_bytes() {
+    use zia_core::http::serialize_http_response_into;
+
+    let mut buf = Vec::new();
+    let long_resp = HttpResponse {
+        status: 200,
+        status_text: String::new(),
+        headers: vec![
+            ("X-Mixed-Case".to_string(), "value".to_string()),
+            ("Content-Length".to_string(), "99999".to_string()),
+            ("CONNECTION".to_string(), "close".to_string()),
+            ("x-lower".to_string(), "ok".to_string()),
+        ],
+        body: b"a much longer first response body payload".to_vec(),
+    };
+    serialize_http_response_into(&mut buf, &long_resp, true);
+    let first = String::from_utf8(buf.clone()).unwrap();
+    assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "got: {first:?}");
+    assert!(first.contains("x-mixed-case: value\r\n"), "got: {first:?}");
+    assert!(first.contains("x-lower: ok\r\n"), "got: {first:?}");
+    assert!(
+        !first.contains("99999"),
+        "user content-length leaked: {first:?}"
+    );
+    assert!(first.contains("content-length: 41\r\n"), "got: {first:?}");
+    assert!(
+        first.contains("connection: keep-alive\r\n\r\n"),
+        "got: {first:?}"
+    );
+
+    let short_resp = HttpResponse {
+        status: 204,
+        status_text: String::new(),
+        headers: vec![],
+        body: Vec::new(),
+    };
+    serialize_http_response_into(&mut buf, &short_resp, false);
+    let second = String::from_utf8(buf).unwrap();
+    assert_eq!(
+        second,
+        "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+}
