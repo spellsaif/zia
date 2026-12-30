@@ -3014,6 +3014,7 @@ dependencies = [
  "h2",
  "http",
  "lumen",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde",

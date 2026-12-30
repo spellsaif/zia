@@ -24,6 +24,7 @@ futures-io = "0.3"
 h2 = "0.4.21"
 http = "1.6.0"
 rcgen = "0.14.12"
+ring = "0.17.14"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1.16.0"
 serde = { version = "1", features = ["derive"] }

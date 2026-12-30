@@ -19,6 +19,7 @@ futures-io.workspace = true
 h2.workspace = true
 http.workspace = true
 lumen.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
