@@ -18,7 +18,7 @@ use lumen::embed::{Ctx, Value};
 
 use crate::h2_server::{serve_h2_connection, TokioIo, H2_PREFACE};
 use crate::http::{
-    parse_http_request, parse_http_response, serialize_http_request, serialize_http_response,
+    parse_http_request, parse_http_response, serialize_http_request, serialize_http_response_into,
     HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES,
 };
 use crate::promise::{HostValue, PromiseId, PromiseTable};
@@ -44,6 +44,13 @@ impl HttpReplySlot {
         if let Some(waker) = self.waker.borrow_mut().take() {
             waker.wake();
         }
+    }
+
+    /// Clears any stale response or waker before reusing this slot for the next
+    /// sequential HTTP/1.1 request on the same connection.
+    pub fn reset(&self) {
+        *self.response.borrow_mut() = None;
+        *self.waker.borrow_mut() = None;
     }
 
     pub async fn wait(&self) -> HttpResponse {
@@ -362,16 +369,31 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     server_id: ServerId,
     queue: Rc<CompletionQueue>,
     mut pending: Vec<u8>,
+    needs_flush: bool,
 ) {
     let mut scratch = vec![0u8; 8192];
+    let mut wire = Vec::<u8>::with_capacity(256);
+    let mut cursor = 0usize;
+    let reply = Rc::new(HttpReplySlot::default());
 
     loop {
-        let parsed = match parse_http_request(&pending) {
+        let parsed = match parse_http_request(&pending[cursor..]) {
             Ok(Some((req, consumed))) => {
-                pending.drain(..consumed);
+                cursor += consumed;
+                if cursor == pending.len() {
+                    pending.clear();
+                    cursor = 0;
+                } else if cursor >= 4096 {
+                    pending.drain(..cursor);
+                    cursor = 0;
+                }
                 req
             }
             Ok(None) => {
+                if cursor > 0 {
+                    pending.drain(..cursor);
+                    cursor = 0;
+                }
                 scratch.clear();
                 scratch.resize(8192, 0);
                 let BufResult(res, buf) = stream.read(scratch).await;
@@ -385,16 +407,18 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             Err(err_msg) => {
-                let wire = serialize_http_response(&HttpResponse::bad_request(err_msg), false);
+                serialize_http_response_into(&mut wire, &HttpResponse::bad_request(err_msg), false);
                 let _ = stream.write_all(wire).await;
-                let _ = stream.flush().await;
+                if needs_flush {
+                    let _ = stream.flush().await;
+                }
                 let _ = stream.shutdown().await;
                 return;
             }
         };
 
         let keep_alive = parsed.keep_alive;
-        let reply = Rc::new(HttpReplySlot::default());
+        reply.reset();
         queue.push_stream_event(CompletionEvent::HandleHttpRequest {
             server_id,
             request: parsed,
@@ -402,9 +426,13 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         });
 
         let response = reply.wait().await;
-        let wire = serialize_http_response(&response, keep_alive);
-        let BufResult(write_res, _) = stream.write_all(wire).await;
-        if write_res.is_err() || stream.flush().await.is_err() {
+        serialize_http_response_into(&mut wire, &response, keep_alive);
+        let BufResult(write_res, buf) = stream.write_all(wire).await;
+        wire = buf;
+        if wire.capacity() > 64 * 1024 {
+            wire = Vec::with_capacity(256);
+        }
+        if write_res.is_err() || (needs_flush && stream.flush().await.is_err()) {
             return;
         }
         if !keep_alive {
@@ -434,7 +462,7 @@ async fn dispatch_plaintext_connection(
                 let check_len = pending.len().min(H2_PREFACE.len());
                 if pending[..check_len] != H2_PREFACE[..check_len] {
                     // Not an HTTP/2 preface; immediately fall back to HTTP/1.1 with zero extra reads.
-                    serve_connection(stream, server_id, queue, pending).await;
+                    serve_connection(stream, server_id, queue, pending, false).await;
                     return;
                 }
             }
@@ -445,7 +473,7 @@ async fn dispatch_plaintext_connection(
         let io = TokioIo::with_prefix(Box::pin(AsyncStream::new(stream)), pending);
         serve_h2_connection(io, server_id, queue).await;
     } else {
-        serve_connection(stream, server_id, queue, pending).await;
+        serve_connection(stream, server_id, queue, pending, false).await;
     }
 }
 
@@ -570,8 +598,14 @@ pub fn spawn_command(
                                             )
                                             .await;
                                         } else {
-                                            serve_connection(tls_stream, server_id, q, Vec::new())
-                                                .await;
+                                            serve_connection(
+                                                tls_stream,
+                                                server_id,
+                                                q,
+                                                Vec::new(),
+                                                true,
+                                            )
+                                            .await;
                                         }
                                     } else {
                                         dispatch_plaintext_connection(stream, server_id, q).await;

@@ -397,3 +397,26 @@ fn url_search_params_handles_plus_and_trailing_empty_and_raw_mutation() {
         vec![" 1 two/three a b true", "flag=&y=two%2Fthree&k=a+b"]
     );
 }
+
+#[test]
+fn response_headers_object_reads_getters_once_and_skips_inherited() {
+    let (mut rt, out) = new_test_runtime();
+
+    rt.eval_script(
+        r#"
+        let calls = 0;
+        const proto = { "x-inherited": "nope" };
+        const headersObj = Object.create(proto);
+        Object.defineProperty(headersObj, "X-One", {
+            enumerable: true,
+            get() { calls += 1; return "first"; },
+        });
+        headersObj["x-one"] = "second";
+        const r = new Response("ok", { headers: headersObj });
+        console.log("calls:" + calls, r.headers.get("x-one"), r.headers.get("x-inherited"));
+        "#,
+    )
+    .expect("Response headers getter test must succeed");
+
+    assert_eq!(out.stdout(), vec!["calls:1 first, second null"]);
+}

@@ -433,11 +433,27 @@ fn zia_http_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
 }
 
 fn zia_http_reply(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let request_id = ctx.coerce_number(args.first().unwrap_or(&Value::Num(0.0)))? as HttpRequestId;
-    let status = ctx.coerce_number(args.get(1).unwrap_or(&Value::Num(200.0)))? as u16;
-    let status_text = ctx
-        .coerce_string(args.get(2).unwrap_or(&Value::Str("".into())))?
-        .to_string();
+    let request_id = match args.first() {
+        Some(Value::Num(n)) => *n as HttpRequestId,
+        Some(v) => ctx.coerce_number(v)? as HttpRequestId,
+        None => 0,
+    };
+    let status = match args.get(1) {
+        Some(Value::Num(n)) => *n as u16,
+        Some(v) => ctx.coerce_number(v)? as u16,
+        None => 200,
+    };
+    let status_text = match args.get(2) {
+        Some(Value::Str(s)) => {
+            if s.is_empty() {
+                String::new()
+            } else {
+                s.to_string()
+            }
+        }
+        Some(v) => ctx.coerce_string(v)?.to_string(),
+        None => String::new(),
+    };
 
     let mut headers = Vec::new();
     if let Some(header_arr) = args.get(3) {
@@ -445,19 +461,33 @@ fn zia_http_reply(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
             let len = ctx
                 .member_get(header_arr, "length")
                 .ok()
-                .and_then(|v| ctx.coerce_number(&v).ok())
+                .and_then(|v| match v {
+                    Value::Num(n) => Some(n),
+                    other => ctx.coerce_number(&other).ok(),
+                })
                 .unwrap_or(0.0) as usize;
-            let mut i = 0;
-            while i + 1 < len {
-                if let (Ok(k), Ok(v)) = (
-                    ctx.member_get_index(header_arr, i),
-                    ctx.member_get_index(header_arr, i + 1),
-                ) {
-                    if let (Ok(ks), Ok(vs)) = (ctx.coerce_string(&k), ctx.coerce_string(&v)) {
-                        headers.push((ks.to_string(), vs.to_string()));
+            if len >= 2 {
+                headers.reserve(len / 2);
+                let mut i = 0;
+                while i + 1 < len {
+                    if let (Ok(k), Ok(v)) = (
+                        ctx.member_get_index(header_arr, i),
+                        ctx.member_get_index(header_arr, i + 1),
+                    ) {
+                        let ks = match k {
+                            Value::Str(s) => Ok(s.to_string()),
+                            other => ctx.coerce_string(&other).map(|s| s.to_string()),
+                        };
+                        let vs = match v {
+                            Value::Str(s) => Ok(s.to_string()),
+                            other => ctx.coerce_string(&other).map(|s| s.to_string()),
+                        };
+                        if let (Ok(k), Ok(v)) = (ks, vs) {
+                            headers.push((k, v));
+                        }
                     }
+                    i += 2;
                 }
-                i += 2;
             }
         }
     }
