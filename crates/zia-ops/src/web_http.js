@@ -748,6 +748,7 @@
           this._bytes = EMPTY_BYTES;
         }
         this.bodyUsed = false;
+        this.signal = null;
         return;
       }
       if (init === undefined) init = {};
@@ -764,6 +765,12 @@
       );
       this._reqId = null;
       this._rawHeaders = undefined;
+
+      const rawSignal = init.signal !== undefined ? init.signal : isReq ? input.signal : null;
+      if (rawSignal !== null && rawSignal !== undefined && !(rawSignal instanceof AbortSignal)) {
+        throw new TypeError("Failed to construct 'Request': member signal is not an AbortSignal.");
+      }
+      this.signal = rawSignal || null;
 
       const hasExplicitBody = init.body !== undefined && init.body !== null;
       if ((this.method === "GET" || this.method === "HEAD") && hasExplicitBody) {

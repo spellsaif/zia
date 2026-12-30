@@ -9,11 +9,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use zia_core::{
-    bind_reuseport_listener, cancel_timer, close_http_server, create_deferred,
+    bind_reuseport_listener, cancel_fetch, cancel_timer, close_http_server, create_deferred,
     load_tls_acceptor_from_paths, normalize_tls_domain, reply_http_request, schedule_timer,
     spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file,
     start_http_server, take_http_request_headers, ConsoleState, Ctx, HttpRequestId, HttpResponse,
-    Permissions, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo,
+    Permissions, PromiseId, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
@@ -43,6 +43,8 @@ pub fn install_core(rt: &mut Runtime) {
             ("stat", 1, zia_stat),
         ],
     );
+    rt.eval_bootstrap(include_str!("abort.js"))
+        .expect("abort.js bootstrap must execute cleanly");
     rt.define_global("__ziaUrlParse", 2, zia_url_parse);
     rt.define_global("__ziaUtf8Encode", 1, zia_utf8_encode);
     rt.define_global("__ziaUtf8Decode", 1, zia_utf8_decode);
@@ -60,6 +62,7 @@ pub fn install_core(rt: &mut Runtime) {
     rt.set_http_dispatcher(dispatcher);
 
     rt.define_global("__ziaFetch", 4, zia_fetch);
+    rt.define_global("__ziaFetchCancel", 1, zia_fetch_cancel);
     rt.eval_bootstrap(include_str!("fetch.js"))
         .expect("fetch.js bootstrap must execute cleanly");
 
@@ -661,7 +664,19 @@ fn zia_fetch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         body,
         tls_domain,
     );
-    Ok(promise)
+    Ok(ctx.make_array(vec![Value::Num(id as f64), promise]))
+}
+
+fn zia_fetch_cancel(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let raw_id = args
+        .first()
+        .map(|v| ctx.coerce_number(v))
+        .transpose()?
+        .unwrap_or(f64::NAN);
+    if !raw_id.is_finite() || raw_id < 0.0 {
+        return Ok(Value::Bool(false));
+    }
+    Ok(Value::Bool(cancel_fetch(ctx, raw_id as PromiseId)))
 }
 
 fn zia_worker_info(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
