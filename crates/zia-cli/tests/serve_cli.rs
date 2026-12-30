@@ -194,17 +194,14 @@ fn send_sigterm(pid: u32) {
 #[cfg(unix)]
 #[test]
 fn cli_serve_exits_cleanly_on_sigterm_when_idle() {
-    let port = free_port();
     let dir = unique_temp_dir("sigterm-idle");
     let script = dir.join("server.js");
     fs::write(
         &script,
-        format!(
-            r#"
-            const srv = Zia.serve({{ hostname: "127.0.0.1", port: {port} }}, () => new Response("ok"));
-            console.log("READY:" + srv.port);
-            "#
-        ),
+        r#"
+        const srv = Zia.serve({ hostname: "127.0.0.1", port: 0 }, () => new Response("ok"));
+        console.log("READY:" + srv.port);
+        "#,
     )
     .unwrap();
 
@@ -219,7 +216,16 @@ fn cli_serve_exits_cleanly_on_sigterm_when_idle() {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read READY line");
-    assert_eq!(line.trim(), format!("READY:{port}"));
+    if !line.trim().starts_with("READY:") {
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr);
+        }
+        let _ = fs::remove_dir_all(&dir);
+        panic!("expected READY line, got {line:?}, stderr={stderr:?}");
+    }
 
     std::thread::sleep(Duration::from_millis(80));
     let start = std::time::Instant::now();
@@ -249,21 +255,18 @@ fn cli_serve_exits_cleanly_on_sigterm_when_idle() {
 #[cfg(unix)]
 #[test]
 fn cli_serve_drains_inflight_request_on_sigterm() {
-    let port = free_port();
     let dir = unique_temp_dir("sigterm-drain");
     let script = dir.join("server.js");
     fs::write(
         &script,
-        format!(
-            r#"
-            const srv = Zia.serve({{ hostname: "127.0.0.1", port: {port} }}, async () => {{
-                console.log("INFLIGHT");
-                await new Promise((r) => setTimeout(r, 180));
-                return new Response("drained-ok");
-            }});
-            console.log("READY:" + srv.port);
-            "#
-        ),
+        r#"
+        const srv = Zia.serve({ hostname: "127.0.0.1", port: 0 }, async () => {
+            console.log("INFLIGHT");
+            await new Promise((r) => setTimeout(r, 180));
+            return new Response("drained-ok");
+        });
+        console.log("READY:" + srv.port);
+        "#,
     )
     .unwrap();
 
@@ -278,7 +281,20 @@ fn cli_serve_drains_inflight_request_on_sigterm() {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read READY line");
-    assert_eq!(line.trim(), format!("READY:{port}"));
+    let port: u16 = line
+        .trim()
+        .strip_prefix("READY:")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut stderr = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_string(&mut stderr);
+            }
+            let _ = fs::remove_dir_all(&dir);
+            panic!("expected READY:<port>, got {line:?}, stderr={stderr:?}");
+        });
 
     let req_thread = std::thread::spawn(move || {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
@@ -326,22 +342,19 @@ fn cli_serve_drains_inflight_request_on_sigterm() {
 
 #[test]
 fn cli_serve_exits_nonzero_when_one_worker_fails() {
-    let port = free_port();
     let dir = unique_temp_dir("fail-fast");
     let script = dir.join("server.js");
     fs::write(
         &script,
-        format!(
-            r#"
-            const srv = Zia.serve({{ hostname: "127.0.0.1", port: {port} }}, () => new Response("ok"));
-            if (Zia.workerId === 1) {{
-                setTimeout(() => {{
-                    Promise.reject(new Error("worker1-boom"));
-                }}, 80);
-            }}
-            console.log("READY:" + Zia.workerId + ":" + srv.port);
-            "#
-        ),
+        r#"
+        const srv = Zia.serve({ hostname: "127.0.0.1", port: 0 }, () => new Response("ok"));
+        if (Zia.workerId === 1) {
+            setTimeout(() => {
+                Promise.reject(new Error("worker1-boom"));
+            }, 80);
+        }
+        console.log("READY:" + Zia.workerId + ":" + srv.port);
+        "#,
     )
     .unwrap();
 
