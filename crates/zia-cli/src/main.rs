@@ -385,11 +385,13 @@ fn execute_serve(file: String, flags: CliFlags) -> ExitCode {
     };
 
     let shared_kv = SharedKv::new();
+    let shutdown = zia_core::install_signal_handlers();
 
     if workers == 1 {
         let mut cfg = prepared.base_config;
         cfg.worker = WorkerInfo { id: 0, count: 1 };
         cfg.kv = shared_kv;
+        cfg.shutdown = Some(shutdown);
         return run_prepared_module(&prepared.source, &prepared.entry_key, cfg);
     }
 
@@ -403,6 +405,7 @@ fn execute_serve(file: String, flags: CliFlags) -> ExitCode {
             count: workers,
         };
         cfg.kv = shared_kv.clone();
+        cfg.shutdown = Some(shutdown.clone());
 
         let handle = std::thread::Builder::new()
             .name(format!("zia-worker-{idx}"))

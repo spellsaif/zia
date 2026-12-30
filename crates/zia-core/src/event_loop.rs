@@ -71,6 +71,7 @@ pub struct HttpServerEntry {
     pub base_url: String,
     pub handler: Value,
     pub closed: Rc<Cell<bool>>,
+    pub accept_cancel: Rc<RefCell<Option<compio::runtime::CancelToken>>>,
 }
 
 /// A scheduled `setTimeout` / `setInterval` callback entry.
@@ -112,6 +113,7 @@ pub enum AsyncCommand {
         server_id: ServerId,
         listener: StdTcpListener,
         closed: Rc<Cell<bool>>,
+        accept_cancel: Rc<RefCell<Option<compio::runtime::CancelToken>>>,
         tls_acceptor: Option<TlsAcceptor>,
     },
     FetchHttp {
@@ -157,6 +159,19 @@ pub enum CompletionEvent {
         request: HttpRequest,
         reply: Rc<HttpReplySlot>,
     },
+    ShutdownRequested,
+    DrainComplete,
+}
+
+/// RAII guard tracking an in-flight HTTP request until its response finishes flushing.
+pub struct ActiveRequestGuard {
+    counter: Rc<Cell<usize>>,
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.counter.set(self.counter.get().saturating_sub(1));
+    }
 }
 
 /// Thread-local completion queue shared between spawned `compio` futures and the loop driver.
@@ -165,6 +180,8 @@ pub struct CompletionQueue {
     events: RefCell<VecDeque<CompletionEvent>>,
     waker: RefCell<Option<Waker>>,
     in_flight: Cell<usize>,
+    active_requests: Rc<Cell<usize>>,
+    draining: Cell<bool>,
 }
 
 impl CompletionQueue {
@@ -174,6 +191,25 @@ impl CompletionQueue {
 
     pub fn has_in_flight_or_ready(&self) -> bool {
         self.in_flight.get() > 0 || !self.events.borrow().is_empty()
+    }
+
+    pub fn begin_request(&self) -> ActiveRequestGuard {
+        self.active_requests.set(self.active_requests.get() + 1);
+        ActiveRequestGuard {
+            counter: Rc::clone(&self.active_requests),
+        }
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.active_requests.get()
+    }
+
+    pub fn set_draining(&self, draining: bool) {
+        self.draining.set(draining);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.get()
     }
 
     pub fn push(&self, event: CompletionEvent) {
@@ -291,18 +327,21 @@ impl EventLoopState {
         self.next_server_id += 1;
         let server_id = self.next_server_id;
         let closed = Rc::new(Cell::new(false));
+        let accept_cancel = Rc::new(RefCell::new(None));
         self.servers.insert(
             server_id,
             HttpServerEntry {
                 base_url,
                 handler,
                 closed: Rc::clone(&closed),
+                accept_cancel: Rc::clone(&accept_cancel),
             },
         );
         self.commands.push_back(AsyncCommand::ServeHttp {
             server_id,
             listener,
             closed,
+            accept_cancel,
             tls_acceptor,
         });
         server_id
@@ -311,9 +350,22 @@ impl EventLoopState {
     pub fn close_http_server(&mut self, id: ServerId) -> bool {
         if let Some(entry) = self.servers.remove(&id) {
             entry.closed.set(true);
+            if let Some(token) = entry.accept_cancel.borrow_mut().take() {
+                token.cancel();
+            }
             true
         } else {
             false
+        }
+    }
+
+    pub fn close_all_servers(&mut self) {
+        let entries: Vec<_> = self.servers.drain().map(|(_, e)| e).collect();
+        for entry in entries {
+            entry.closed.set(true);
+            if let Some(token) = entry.accept_cancel.borrow_mut().take() {
+                token.cancel();
+            }
         }
     }
 
@@ -439,7 +491,8 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             }
         };
 
-        let keep_alive = parsed.keep_alive;
+        let _req_guard = queue.begin_request();
+        let keep_alive = parsed.keep_alive && !queue.is_draining();
         reply.reset();
         queue.push_stream_event(CompletionEvent::HandleHttpRequest {
             server_id,
@@ -448,6 +501,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         });
 
         let response = reply.wait().await;
+        let keep_alive = keep_alive && !queue.is_draining();
         serialize_http_response_into(&mut wire, &response, keep_alive);
         let BufResult(write_res, buf) = stream.write_all(wire).await;
         wire = buf;
@@ -590,15 +644,22 @@ pub fn spawn_command(
             server_id,
             listener,
             closed,
+            accept_cancel,
             tls_acceptor,
         } => {
             io_rt
                 .spawn(async move {
+                    use compio::runtime::FutureExt as _;
                     let Ok(tcp_listener) = compio::net::TcpListener::from_std(listener) else {
                         return;
                     };
                     while !closed.get() {
-                        match tcp_listener.accept().await {
+                        let token = compio::runtime::CancelToken::new();
+                        *accept_cancel.borrow_mut() = Some(token.clone());
+                        if closed.get() {
+                            break;
+                        }
+                        match tcp_listener.accept().with_cancel(token).await {
                             Ok((stream, _peer)) => {
                                 if closed.get() {
                                     break;
