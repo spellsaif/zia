@@ -542,10 +542,12 @@
 
   const EMPTY_BYTES = new Uint8Array(0);
 
+  const hasOwn = Object.prototype.hasOwnProperty;
+
   function appendFlatHeader(flat, name, value) {
-    const key = String(name).toLowerCase();
-    const val = String(value);
-    if (key !== "set-cookie") {
+    const key = (typeof name === "string" ? name : String(name)).toLowerCase();
+    const val = typeof value === "string" ? value : String(value);
+    if (flat.length > 0 && key !== "set-cookie") {
       for (let i = 0; i < flat.length; i += 2) {
         if (flat[i] === key) {
           flat[i + 1] = `${flat[i + 1]}, ${val}`;
@@ -570,14 +572,17 @@
       return flat.length > 0 ? flat : null;
     }
     if (typeof init === "object") {
-      const keys = Object.keys(init);
-      if (keys.length === 0) return null;
-      const flat = [];
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        appendFlatHeader(flat, k, init[k]);
+      let flat = null;
+      for (const k in init) {
+        if (!hasOwn.call(init, k)) continue;
+        const v = init[k];
+        if (flat === null) {
+          flat = [k.toLowerCase(), typeof v === "string" ? v : String(v)];
+        } else {
+          appendFlatHeader(flat, k, v);
+        }
       }
-      return flat.length > 0 ? flat : null;
+      return flat;
     }
     return null;
   }

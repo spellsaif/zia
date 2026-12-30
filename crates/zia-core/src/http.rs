@@ -167,30 +167,63 @@ fn default_reason_phrase(status: u16) -> &'static str {
     }
 }
 
-/// Serializes an [`HttpResponse`] into HTTP/1.1 wire bytes.
-pub fn serialize_http_response(resp: &HttpResponse, keep_alive: bool) -> Vec<u8> {
+fn push_usize(out: &mut Vec<u8>, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+/// Serializes an [`HttpResponse`] into an existing HTTP/1.1 wire buffer,
+/// clearing any previous contents while retaining its allocation.
+pub fn serialize_http_response_into(out: &mut Vec<u8>, resp: &HttpResponse, keep_alive: bool) {
     let reason = if resp.status_text.is_empty() {
         default_reason_phrase(resp.status)
     } else {
         &resp.status_text
     };
 
-    let mut out = Vec::with_capacity(128 + resp.body.len());
-    out.extend_from_slice(format!("HTTP/1.1 {} {reason}\r\n", resp.status).as_bytes());
+    out.clear();
+    out.reserve(128 + resp.body.len());
+    out.extend_from_slice(b"HTTP/1.1 ");
+    push_usize(out, resp.status as usize);
+    out.push(b' ');
+    out.extend_from_slice(reason.as_bytes());
+    out.extend_from_slice(b"\r\n");
     for (name, value) in &resp.headers {
-        let lower = name.to_ascii_lowercase();
-        if lower == "content-length" || lower == "connection" {
+        if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("connection") {
             continue;
         }
-        out.extend_from_slice(format!("{lower}: {value}\r\n").as_bytes());
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            out.extend(name.bytes().map(|b| b.to_ascii_lowercase()));
+        } else {
+            out.extend_from_slice(name.as_bytes());
+        }
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(format!("content-length: {}\r\n", resp.body.len()).as_bytes());
+    out.extend_from_slice(b"content-length: ");
+    push_usize(out, resp.body.len());
     out.extend_from_slice(if keep_alive {
-        b"connection: keep-alive\r\n\r\n".as_slice()
+        b"\r\nconnection: keep-alive\r\n\r\n".as_slice()
     } else {
-        b"connection: close\r\n\r\n".as_slice()
+        b"\r\nconnection: close\r\n\r\n".as_slice()
     });
     out.extend_from_slice(&resp.body);
+}
+
+/// Serializes an [`HttpResponse`] into HTTP/1.1 wire bytes.
+pub fn serialize_http_response(resp: &HttpResponse, keep_alive: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128 + resp.body.len());
+    serialize_http_response_into(&mut out, resp, keep_alive);
     out
 }
 

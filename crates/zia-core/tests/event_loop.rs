@@ -149,3 +149,40 @@ fn promise_ids_are_monotonic_and_never_reused() {
     }
     assert!(ids[0] < ids[1] && ids[1] < ids[2], "ids: {ids:?}");
 }
+
+#[test]
+fn http_reply_slot_reset_clears_stale_response() {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+    use zia_core::event_loop::HttpReplySlot;
+    use zia_core::HttpResponse;
+
+    let slot = HttpReplySlot::default();
+    slot.send(HttpResponse {
+        status: 200,
+        status_text: String::new(),
+        headers: vec![],
+        body: b"stale".to_vec(),
+    });
+    slot.reset();
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut = pin!(slot.wait());
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+    slot.send(HttpResponse {
+        status: 201,
+        status_text: String::new(),
+        headers: vec![],
+        body: b"fresh".to_vec(),
+    });
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(resp) => {
+            assert_eq!(resp.status, 201);
+            assert_eq!(resp.body, b"fresh");
+        }
+        Poll::Pending => panic!("expected fresh response after send"),
+    }
+}
