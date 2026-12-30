@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use zia_core::{
     bind_reuseport_listener, cancel_fetch, cancel_timer, close_http_server, create_deferred,
-    fill_random_bytes,
-    load_tls_acceptor_from_paths, normalize_tls_domain, reply_http_request, schedule_timer,
-    spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file,
-    start_http_server, take_http_request_headers, ConsoleState, Ctx, HttpRequestId, HttpResponse,
-    Permissions, PromiseId, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo,
+    fill_random_bytes, load_tls_acceptor_from_paths, normalize_tls_domain, reply_http_request,
+    schedule_timer, spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat,
+    spawn_write_file, start_http_server, take_http_request_headers, ConsoleState, Ctx,
+    HttpRequestId, HttpResponse, Permissions, PromiseId, Runtime, ServerId, SharedKv, TimerId,
+    Value, WorkerInfo,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
