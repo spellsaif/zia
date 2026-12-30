@@ -329,7 +329,7 @@ fn zia_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 
 fn zia_utf8_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let text = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
-    ctx.make_uint8array(text.as_bytes())
+    ctx.make_uint8array_fast(text.as_bytes())
 }
 
 fn zia_utf8_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
