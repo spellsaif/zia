@@ -26,10 +26,10 @@ pub mod tls;
 
 pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig};
 pub use event_loop::{
-    cancel_timer, close_http_server, create_deferred, reply_http_request, schedule_timer,
-    settle_promise_after, spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat,
-    spawn_write_file, start_http_server, take_http_request_headers, HttpDispatcher, HttpRequestId,
-    ServerId, TimerId,
+    cancel_fetch, cancel_timer, close_http_server, create_deferred, reply_http_request,
+    schedule_timer, settle_promise_after, spawn_fetch_http, spawn_read_file, spawn_read_text_file,
+    spawn_stat, spawn_write_file, start_http_server, take_http_request_headers, HttpDispatcher,
+    HttpRequestId, ServerId, TimerId,
 };
 use event_loop::{
     host_value_to_js, spawn_command, AsyncCommand, CompletionEvent, CompletionQueue, EventLoopState,
@@ -642,7 +642,10 @@ impl Runtime {
                     .ctx()
                     .op_state()
                     .get_mut::<EventLoopState>()
-                    .map(|s| s.take_promise_io_bytes(id))
+                    .map(|s| {
+                        s.take_fetch_cancel(id);
+                        s.take_promise_io_bytes(id)
+                    })
                     .unwrap_or(0);
                 if released_bytes > 0 {
                     if let Some(gov) = self.engine.ctx().op_state().get_mut::<MemoryGovernor>() {

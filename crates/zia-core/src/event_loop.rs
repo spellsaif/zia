@@ -123,7 +123,24 @@ pub enum AsyncCommand {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
         tls: Option<(TlsConnector, String)>,
+        cancel: Rc<FetchCancel>,
     },
+}
+
+/// Cooperative cancellation handle for an in-flight `fetch()` task on the thread-local loop.
+#[derive(Default)]
+pub struct FetchCancel {
+    aborted: Cell<bool>,
+    token: RefCell<Option<compio::runtime::CancelToken>>,
+}
+
+impl FetchCancel {
+    fn cancel(&self) {
+        self.aborted.set(true);
+        if let Some(token) = self.token.borrow_mut().take() {
+            token.cancel();
+        }
+    }
 }
 
 /// Event delivered back to the JS thread when a `compio` future completes.
@@ -208,6 +225,7 @@ pub struct EventLoopState {
     servers: HashMap<ServerId, HttpServerEntry>,
     pending_replies: HashMap<HttpRequestId, PendingHttpRequest>,
     promise_io_bytes: HashMap<PromiseId, usize>,
+    fetch_cancels: HashMap<PromiseId, Rc<FetchCancel>>,
     tls_client_config: Option<Arc<rustls::ClientConfig>>,
     commands: VecDeque<AsyncCommand>,
 }
@@ -230,6 +248,10 @@ impl EventLoopState {
 
     pub fn take_promise_io_bytes(&mut self, id: PromiseId) -> usize {
         self.promise_io_bytes.remove(&id).unwrap_or(0)
+    }
+
+    pub fn take_fetch_cancel(&mut self, id: PromiseId) -> Option<Rc<FetchCancel>> {
+        self.fetch_cancels.remove(&id)
     }
     pub fn schedule_timer(
         &mut self,
@@ -628,12 +650,37 @@ pub fn spawn_command(
             headers,
             body,
             tls,
+            cancel,
         } => {
+            if cancel.aborted.get() {
+                queue.push(CompletionEvent::SettlePromise {
+                    id,
+                    outcome: Err("The operation was aborted.".to_string()),
+                });
+                return;
+            }
             io_rt
                 .spawn(async move {
+                    use compio::runtime::FutureExt as _;
+                    if cancel.aborted.get() {
+                        queue.push(CompletionEvent::SettlePromise {
+                            id,
+                            outcome: Err("The operation was aborted.".to_string()),
+                        });
+                        return;
+                    }
+                    let token = compio::runtime::CancelToken::new();
+                    *cancel.token.borrow_mut() = Some(token.clone());
                     let outcome =
                         run_http_fetch(addr, &method, &target, &host_header, &headers, &body, tls)
+                            .with_cancel(token)
                             .await;
+                    cancel.token.borrow_mut().take();
+                    let outcome = if cancel.aborted.get() {
+                        Err("The operation was aborted.".to_string())
+                    } else {
+                        outcome
+                    };
                     queue.push(CompletionEvent::SettlePromise { id, outcome });
                 })
                 .detach();
@@ -882,6 +929,8 @@ pub fn spawn_fetch_http(
         let connector = tls::connector_from_config(state.tls_client_config());
         (connector, domain)
     });
+    let cancel = Rc::new(FetchCancel::default());
+    state.fetch_cancels.insert(id, Rc::clone(&cancel));
     state.queue_command(AsyncCommand::FetchHttp {
         id,
         addr,
@@ -891,7 +940,21 @@ pub fn spawn_fetch_http(
         headers,
         body,
         tls,
+        cancel,
     });
+}
+
+/// Cancels an in-flight `fetch()` operation if it has not yet settled.
+pub fn cancel_fetch(ctx: &mut Ctx, id: PromiseId) -> bool {
+    let Some(cancel) = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .and_then(|s| s.take_fetch_cancel(id))
+    else {
+        return false;
+    };
+    cancel.cancel();
+    true
 }
 
 /// Converts a `Send`-safe [`HostValue`] into a JS [`Value`] on the isolate thread.
