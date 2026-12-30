@@ -12,6 +12,7 @@ static OS_SIGNAL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 #[derive(Clone, Debug, Default)]
 pub struct ShutdownSignal {
     requested: Arc<AtomicBool>,
+    #[cfg(unix)]
     listen_os_signals: bool,
 }
 
@@ -28,14 +29,15 @@ impl ShutdownSignal {
 
     /// Returns `true` once shutdown has been requested programmatically or via OS signal.
     pub fn is_requested(&self) -> bool {
-        if self.requested.load(Ordering::Acquire) {
-            return true;
-        }
+        let local = self.requested.load(Ordering::Acquire);
         #[cfg(unix)]
-        if self.listen_os_signals && OS_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
-            return true;
+        {
+            local || (self.listen_os_signals && OS_SHUTDOWN_REQUESTED.load(Ordering::Acquire))
         }
-        false
+        #[cfg(not(unix))]
+        {
+            local
+        }
     }
 }
 
