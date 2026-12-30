@@ -323,3 +323,62 @@ fn cli_serve_drains_inflight_request_on_sigterm() {
         "expected graceful exit code 0, got {status:?}"
     );
 }
+
+#[test]
+fn cli_serve_exits_nonzero_when_one_worker_fails() {
+    let port = free_port();
+    let dir = unique_temp_dir("fail-fast");
+    let script = dir.join("server.js");
+    fs::write(
+        &script,
+        format!(
+            r#"
+            const srv = Zia.serve({{ hostname: "127.0.0.1", port: {port} }}, () => new Response("ok"));
+            if (Zia.workerId === 1) {{
+                setTimeout(() => {{
+                    Promise.reject(new Error("worker1-boom"));
+                }}, 80);
+            }}
+            console.log("READY:" + Zia.workerId + ":" + srv.port);
+            "#
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(zia_bin())
+        .args(["serve", "--workers=2", script.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zia serve");
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&dir);
+            panic!("zia serve hung with surviving worker instead of failing fast");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "expected exit code 1 when worker 1 fails, got {status:?}, stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("worker1-boom"),
+        "expected worker failure message on stderr, got {stderr:?}"
+    );
+}

@@ -405,15 +405,41 @@ fn execute_serve(file: String, flags: CliFlags) -> ExitCode {
             count: workers,
         };
         cfg.kv = shared_kv.clone();
-        cfg.shutdown = Some(shutdown.clone());
+        let worker_shutdown = shutdown.clone();
+        cfg.shutdown = Some(worker_shutdown.clone());
 
         let handle = std::thread::Builder::new()
             .name(format!("zia-worker-{idx}"))
-            .spawn(move || run_prepared_module(&source, &entry_key, cfg));
+            .spawn(move || {
+                struct WorkerExitGuard {
+                    shutdown: zia_core::ShutdownSignal,
+                    completed_cleanly: bool,
+                }
+                impl Drop for WorkerExitGuard {
+                    fn drop(&mut self) {
+                        if !self.completed_cleanly {
+                            self.shutdown.request();
+                        }
+                    }
+                }
+                let mut guard = WorkerExitGuard {
+                    shutdown: worker_shutdown,
+                    completed_cleanly: false,
+                };
+                let code = run_prepared_module(&source, &entry_key, cfg);
+                if code == ExitCode::SUCCESS {
+                    guard.completed_cleanly = true;
+                }
+                code
+            });
         match handle {
             Ok(h) => handles.push(h),
             Err(err) => {
                 eprintln!("error: failed to spawn worker {idx}: {err}");
+                shutdown.request();
+                for h in handles {
+                    let _ = h.join();
+                }
                 return ExitCode::from(1);
             }
         }
