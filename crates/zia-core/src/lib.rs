@@ -75,6 +75,12 @@ impl Default for WorkerInfo {
 
 /// Default upper bound on distinct keys in [`SharedKv`] to prevent unbounded memory growth.
 pub const DEFAULT_MAX_KV_ENTRIES: usize = 100_000;
+/// Default maximum key size in bytes for [`SharedKv`].
+pub const DEFAULT_MAX_KV_KEY_BYTES: usize = 1024;
+/// Default maximum value size in bytes for [`SharedKv`].
+pub const DEFAULT_MAX_KV_VALUE_BYTES: usize = 64 * 1024;
+/// Default maximum combined key+value byte budget for [`SharedKv`].
+pub const DEFAULT_MAX_KV_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct KvEntry {
@@ -88,14 +94,38 @@ impl KvEntry {
     }
 }
 
+#[derive(Debug, Default)]
+struct KvInner {
+    map: HashMap<String, KvEntry>,
+    total_bytes: usize,
+}
+
+impl KvInner {
+    fn retain_live(&mut self, now: Instant) {
+        let mut removed_bytes = 0usize;
+        self.map.retain(|k, e| {
+            if e.is_expired(now) {
+                removed_bytes = removed_bytes.saturating_add(k.len().saturating_add(e.value.len()));
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+}
+
 /// Thread-safe in-process key-value store shared across `zia serve` workers.
 ///
 /// Entries are volatile (in-memory per process), support optional TTL expiration,
-/// and are bounded by `max_entries` (default [`DEFAULT_MAX_KV_ENTRIES`]).
+/// and are bounded by entry count as well as key, value, and total byte budgets.
 #[derive(Debug, Clone)]
 pub struct SharedKv {
-    inner: Arc<RwLock<HashMap<String, KvEntry>>>,
+    inner: Arc<RwLock<KvInner>>,
     max_entries: usize,
+    max_key_bytes: usize,
+    max_value_bytes: usize,
+    max_total_bytes: usize,
 }
 
 impl Default for SharedKv {
@@ -110,17 +140,46 @@ impl SharedKv {
     }
 
     pub fn with_max_entries(max_entries: usize) -> Self {
+        Self::with_limits(
+            max_entries,
+            DEFAULT_MAX_KV_KEY_BYTES,
+            DEFAULT_MAX_KV_VALUE_BYTES,
+            DEFAULT_MAX_KV_TOTAL_BYTES,
+        )
+    }
+
+    pub fn with_limits(
+        max_entries: usize,
+        max_key_bytes: usize,
+        max_value_bytes: usize,
+        max_total_bytes: usize,
+    ) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(RwLock::new(KvInner::default())),
             max_entries: max_entries.max(1),
+            max_key_bytes: max_key_bytes.max(1),
+            max_value_bytes: max_value_bytes.max(1),
+            max_total_bytes: max_total_bytes.max(1),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.read().map(|g| g.map.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.inner.read().map(|g| g.total_bytes).unwrap_or(0)
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
         let now = Instant::now();
         let expired = {
             let guard = self.inner.read().ok()?;
-            match guard.get(key) {
+            match guard.map.get(key) {
                 Some(entry) if !entry.is_expired(now) => return Some(entry.value.clone()),
                 Some(_) => true,
                 None => return None,
@@ -128,27 +187,55 @@ impl SharedKv {
         };
         if expired {
             if let Ok(mut guard) = self.inner.write() {
-                if guard.get(key).is_some_and(|e| e.is_expired(now)) {
-                    guard.remove(key);
+                if guard.map.get(key).is_some_and(|e| e.is_expired(now)) {
+                    if let Some(removed) = guard.map.remove(key) {
+                        let cost = key.len().saturating_add(removed.value.len());
+                        guard.total_bytes = guard.total_bytes.saturating_sub(cost);
+                    }
                 }
             }
         }
         None
     }
 
-    /// Sets `key` to `value` with an optional TTL. Returns `false` if the store is full
-    /// and `key` is new.
+    /// Sets `key` to `value` with an optional TTL. Returns `false` if the key/value exceeds
+    /// size limits or the store cannot fit it within `max_entries` / `max_total_bytes`.
     pub fn set(&self, key: String, value: String, ttl: Option<Duration>) -> bool {
+        if key.len() > self.max_key_bytes || value.len() > self.max_value_bytes {
+            return false;
+        }
         let now = Instant::now();
         let expires_at = ttl.map(|d| now + d);
-        if let Ok(mut m) = self.inner.write() {
-            if !m.contains_key(&key) && m.len() >= self.max_entries {
-                m.retain(|_, e| !e.is_expired(now));
-                if m.len() >= self.max_entries {
+        let new_cost = key.len().saturating_add(value.len());
+        if let Ok(mut inner) = self.inner.write() {
+            let (is_existing, old_cost) = match inner.map.get(&key) {
+                Some(e) => (true, key.len().saturating_add(e.value.len())),
+                None => (false, 0),
+            };
+            let mut projected = inner
+                .total_bytes
+                .saturating_sub(old_cost)
+                .saturating_add(new_cost);
+            if (!is_existing && inner.map.len() >= self.max_entries)
+                || projected > self.max_total_bytes
+            {
+                inner.retain_live(now);
+                let (still_existing, refreshed_old_cost) = match inner.map.get(&key) {
+                    Some(e) => (true, key.len().saturating_add(e.value.len())),
+                    None => (false, 0),
+                };
+                projected = inner
+                    .total_bytes
+                    .saturating_sub(refreshed_old_cost)
+                    .saturating_add(new_cost);
+                if (!still_existing && inner.map.len() >= self.max_entries)
+                    || projected > self.max_total_bytes
+                {
                     return false;
                 }
             }
-            m.insert(key, KvEntry { value, expires_at });
+            inner.map.insert(key, KvEntry { value, expires_at });
+            inner.total_bytes = projected;
             true
         } else {
             false
@@ -156,11 +243,14 @@ impl SharedKv {
     }
 
     pub fn delete(&self, key: &str) -> bool {
-        self.inner
-            .write()
-            .ok()
-            .and_then(|mut m| m.remove(key))
-            .is_some()
+        if let Ok(mut inner) = self.inner.write() {
+            if let Some(removed) = inner.map.remove(key) {
+                let cost = key.len().saturating_add(removed.value.len());
+                inner.total_bytes = inner.total_bytes.saturating_sub(cost);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn has(&self, key: &str) -> bool {
@@ -168,35 +258,65 @@ impl SharedKv {
     }
 
     pub fn clear(&self) {
-        if let Ok(mut m) = self.inner.write() {
-            m.clear();
+        if let Ok(mut inner) = self.inner.write() {
+            inner.map.clear();
+            inner.total_bytes = 0;
         }
     }
 
     /// Atomically increments an integer counter stored under `key` by `delta` and returns the new value.
     pub fn incr(&self, key: String, delta: i64) -> i64 {
+        if key.len() > self.max_key_bytes {
+            return 0;
+        }
         let now = Instant::now();
-        if let Ok(mut m) = self.inner.write() {
-            let (current, expires_at) = match m.get(&key) {
-                Some(e) if !e.is_expired(now) => {
-                    (e.value.parse::<i64>().unwrap_or(0), e.expires_at)
-                }
-                _ => (0, None),
+        if let Ok(mut inner) = self.inner.write() {
+            let (current, expires_at, old_cost, is_existing) = match inner.map.get(&key) {
+                Some(e) if !e.is_expired(now) => (
+                    e.value.parse::<i64>().unwrap_or(0),
+                    e.expires_at,
+                    key.len().saturating_add(e.value.len()),
+                    true,
+                ),
+                Some(e) => (0, None, key.len().saturating_add(e.value.len()), true),
+                None => (0, None, 0, false),
             };
             let next = current.saturating_add(delta);
-            if !m.contains_key(&key) && m.len() >= self.max_entries {
-                m.retain(|_, e| !e.is_expired(now));
-                if m.len() >= self.max_entries {
+            let next_str = next.to_string();
+            if next_str.len() > self.max_value_bytes {
+                return current;
+            }
+            let new_cost = key.len().saturating_add(next_str.len());
+            let mut projected = inner
+                .total_bytes
+                .saturating_sub(old_cost)
+                .saturating_add(new_cost);
+            if (!is_existing && inner.map.len() >= self.max_entries)
+                || projected > self.max_total_bytes
+            {
+                inner.retain_live(now);
+                let (still_existing, refreshed_old_cost) = match inner.map.get(&key) {
+                    Some(e) => (true, key.len().saturating_add(e.value.len())),
+                    None => (false, 0),
+                };
+                projected = inner
+                    .total_bytes
+                    .saturating_sub(refreshed_old_cost)
+                    .saturating_add(new_cost);
+                if (!still_existing && inner.map.len() >= self.max_entries)
+                    || projected > self.max_total_bytes
+                {
                     return current;
                 }
             }
-            m.insert(
+            inner.map.insert(
                 key,
                 KvEntry {
-                    value: next.to_string(),
+                    value: next_str,
                     expires_at,
                 },
             );
+            inner.total_bytes = projected;
             next
         } else {
             delta
