@@ -245,3 +245,37 @@ fn cli_invalid_flag_exits_with_usage_error() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!output.stderr.is_empty());
 }
+
+#[test]
+fn cli_sandbox_allow_env_flag_permits_only_listed_var() {
+    let output = Command::new(zia_bin())
+        .env("ZIA_CLI_OK", "yes")
+        .env("ZIA_CLI_SECRET", "no")
+        .args([
+            "eval",
+            "--sandbox",
+            "--allow-env=ZIA_CLI_OK",
+            r#"
+            console.log(Zia.env.get("ZIA_CLI_OK"));
+            try {
+                Zia.env.get("ZIA_CLI_SECRET");
+                console.log("LEAK");
+            } catch (e) {
+                console.log("blocked:" + e.message.includes("PermissionDenied"));
+            }
+            console.log(Object.keys(Zia.env.toObject()).join(","));
+            "#,
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "yes\nblocked:true\nZIA_CLI_OK\n"
+    );
+}
