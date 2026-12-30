@@ -23,6 +23,7 @@ compio = { version = "0.19.2", default-features = false, features = ["runtime", 
 futures-io = "0.3"
 h2 = "0.4.21"
 http = "1.6.0"
+libc = "0.2.192"
 rcgen = "0.14.12"
 ring = "0.17.14"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }

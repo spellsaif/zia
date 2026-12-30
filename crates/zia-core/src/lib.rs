@@ -22,6 +22,7 @@ pub mod http;
 pub mod memory;
 pub mod permissions;
 pub mod promise;
+pub mod shutdown;
 pub mod tls;
 
 pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig};
@@ -41,6 +42,7 @@ pub use http::{
 pub use memory::{MemoryBudget, MemoryGovernor, MemorySnapshot, PressureLevel};
 pub use permissions::{AllowRule, PermissionDenied, Permissions};
 pub use promise::{HostValue, PromiseId, PromiseTable};
+pub use shutdown::{install_signal_handlers, ShutdownSignal};
 pub use tls::{load_tls_acceptor_from_paths, normalize_tls_domain};
 
 /// Internal JS helper that creates a `(promise, resolve, reject)` triple without
@@ -214,6 +216,10 @@ pub struct RuntimeConfig {
     pub worker: WorkerInfo,
     /// Process-wide shared key-value store accessible across workers via `Zia.kv`.
     pub kv: SharedKv,
+    /// Optional shutdown signal used by `zia serve` to stop accepting and drain requests.
+    pub shutdown: Option<ShutdownSignal>,
+    /// Maximum time to wait for in-flight HTTP requests to drain on shutdown.
+    pub shutdown_timeout: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -223,6 +229,8 @@ impl Default for RuntimeConfig {
             permissions: Permissions::unrestricted(),
             worker: WorkerInfo::default(),
             kv: SharedKv::new(),
+            shutdown: None,
+            shutdown_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -308,6 +316,8 @@ pub struct Runtime {
     io_runtime: Option<compio::runtime::Runtime>,
     completions: Rc<CompletionQueue>,
     completions_since_gc: u64,
+    shutdown: Option<ShutdownSignal>,
+    shutdown_timeout: Duration,
 }
 
 impl Default for Runtime {
@@ -352,6 +362,8 @@ impl Runtime {
             io_runtime: None,
             completions: Rc::new(CompletionQueue::default()),
             completions_since_gc: 0,
+            shutdown: config.shutdown,
+            shutdown_timeout: config.shutdown_timeout,
         }
     }
 
@@ -569,11 +581,37 @@ impl Runtime {
     }
 
     fn drive_event_loop(&mut self) -> Result<(), RuntimeError> {
-        while self.has_live_work() {
+        let mut shutdown_watcher_spawned = false;
+        let mut drain_deadline: Option<Instant> = None;
+
+        while self.has_live_work()
+            || (drain_deadline.is_some() && self.completions.active_requests() > 0)
+        {
+            // Allow timers/fetch scheduled by in-flight handlers during drain to run.
             self.flush_commands()?;
 
+            if !shutdown_watcher_spawned {
+                if let Some(sig) = self.shutdown.clone() {
+                    shutdown_watcher_spawned = true;
+                    let queue = Rc::clone(&self.completions);
+                    let io_rt = self.ensure_io_runtime()?;
+                    io_rt
+                        .spawn(async move {
+                            while !sig.is_requested() {
+                                compio::time::sleep(Duration::from_millis(15)).await;
+                            }
+                            queue.push_stream_event(CompletionEvent::ShutdownRequested);
+                        })
+                        .detach();
+                }
+            }
+
             // A command may have been cancelled or no task was scheduled to settle a Promise.
-            if !self.has_live_work() || !self.completions.has_in_flight_or_ready() {
+            if (!self.has_live_work()
+                && !(drain_deadline.is_some() && self.completions.active_requests() > 0))
+                || (!self.completions.has_in_flight_or_ready()
+                    && !(drain_deadline.is_some() && self.completions.active_requests() > 0))
+            {
                 break;
             }
 
@@ -586,8 +624,47 @@ impl Runtime {
                 io_rt.block_on(queue.wait_for_event());
             };
 
-            self.dispatch_completion(event)?;
+            match event {
+                CompletionEvent::ShutdownRequested => {
+                    if drain_deadline.is_none() {
+                        self.completions.set_draining(true);
+                        if let Some(state) =
+                            self.engine.ctx().op_state().get_mut::<EventLoopState>()
+                        {
+                            state.close_all_servers();
+                        }
+                        let deadline = Instant::now() + self.shutdown_timeout;
+                        drain_deadline = Some(deadline);
+                        if self.completions.active_requests() == 0 {
+                            break;
+                        }
+                        let queue = Rc::clone(&self.completions);
+                        let io_rt = self.ensure_io_runtime()?;
+                        io_rt
+                            .spawn(async move {
+                                while queue.active_requests() > 0 && Instant::now() < deadline {
+                                    compio::time::sleep(Duration::from_millis(15)).await;
+                                }
+                                queue.push_stream_event(CompletionEvent::DrainComplete);
+                            })
+                            .detach();
+                    }
+                    continue;
+                }
+                CompletionEvent::DrainComplete => {
+                    break;
+                }
+                other => {
+                    self.dispatch_completion(other)?;
+                }
+            }
+
             self.drain_microtasks_and_check_rejections()?;
+            if let Some(deadline) = drain_deadline {
+                if self.completions.active_requests() == 0 || Instant::now() >= deadline {
+                    break;
+                }
+            }
             self.completions_since_gc += 1;
             if self.completions_since_gc >= GC_CHECK_INTERVAL {
                 self.completions_since_gc = 0;
@@ -743,6 +820,7 @@ impl Runtime {
                     );
                 }
             }
+            CompletionEvent::ShutdownRequested | CompletionEvent::DrainComplete => {}
         }
         Ok(())
     }

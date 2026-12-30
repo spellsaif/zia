@@ -28,5 +28,8 @@ socket2.workspace = true
 tokio.workspace = true
 webpki-roots.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

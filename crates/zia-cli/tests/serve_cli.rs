@@ -181,3 +181,145 @@ fn cli_serve_exposes_worker_info_and_shared_kv() {
     let _ = child.wait();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+fn send_sigterm(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("invoke kill -TERM");
+    assert!(status.success(), "kill -TERM {pid} failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_serve_exits_cleanly_on_sigterm_when_idle() {
+    let port = free_port();
+    let dir = unique_temp_dir("sigterm-idle");
+    let script = dir.join("server.js");
+    fs::write(
+        &script,
+        format!(
+            r#"
+            const srv = Zia.serve({{ hostname: "127.0.0.1", port: {port} }}, () => new Response("ok"));
+            console.log("READY:" + srv.port);
+            "#
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(zia_bin())
+        .args(["serve", "--workers=2", script.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zia serve");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read READY line");
+    assert_eq!(line.trim(), format!("READY:{port}"));
+
+    std::thread::sleep(Duration::from_millis(80));
+    let start = std::time::Instant::now();
+    send_sigterm(child.id());
+
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&dir);
+            panic!("zia serve did not exit cleanly within 3s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "expected graceful exit code 0, got {status:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_serve_drains_inflight_request_on_sigterm() {
+    let port = free_port();
+    let dir = unique_temp_dir("sigterm-drain");
+    let script = dir.join("server.js");
+    fs::write(
+        &script,
+        format!(
+            r#"
+            const srv = Zia.serve({{ hostname: "127.0.0.1", port: {port} }}, async () => {{
+                console.log("INFLIGHT");
+                await new Promise((r) => setTimeout(r, 180));
+                return new Response("drained-ok");
+            }});
+            console.log("READY:" + srv.port);
+            "#
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(zia_bin())
+        .args(["serve", "--workers=1", script.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zia serve");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read READY line");
+    assert_eq!(line.trim(), format!("READY:{port}"));
+
+    let req_thread = std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    // Wait until handler actually starts processing the request.
+    let mut inflight = String::new();
+    reader.read_line(&mut inflight).expect("read INFLIGHT line");
+    assert_eq!(inflight.trim(), "INFLIGHT");
+
+    let start = std::time::Instant::now();
+    send_sigterm(child.id());
+
+    let resp = req_thread.join().expect("request thread");
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&dir);
+            panic!("zia serve did not exit within 3s after draining");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        resp.starts_with("HTTP/1.1 200") && resp.contains("drained-ok"),
+        "in-flight request should finish cleanly, got: {resp:?}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "expected graceful exit code 0, got {status:?}"
+    );
+}
