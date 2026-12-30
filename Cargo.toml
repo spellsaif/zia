@@ -14,9 +14,10 @@ rust-version = "1.88"
 repository = "https://github.com/spellsaif/zia"
 
 [workspace.dependencies]
-# Pinned to spellsaif/lumen `zia-engine` (v0.1.23 + 6 isolated Zia perf commits).
+# Pinned to upstream lucid-softworks/lumen main (v0.1.25 + #1552 and #1532).
+# Includes all 5 merged Zia PRs (#1548-#1552) with review fixes.
 # `intl` and `temporal` stay opt-in to keep builds, binaries, and cold starts lean.
-lumen = { git = "https://github.com/spellsaif/lumen.git", rev = "4359b4de8d26a86c932fdb4f82f3feafcd7fa012", default-features = false, features = ["embed"] }
+lumen = { git = "https://github.com/lucid-softworks/lumen.git", rev = "21fcaab771bfeb9948b3f66ff78ef351a8c1885c", default-features = false, features = ["embed"] }
 bytes = "1.12.2"
 compio = { version = "0.19.2", default-features = false, features = ["runtime", "time", "fs", "net", "tls", "rustls", "ring", "io-compat", "io-uring", "polling"] }
 futures-io = "0.3"
