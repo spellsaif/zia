@@ -166,6 +166,10 @@ impl Permissions {
             }
         }
     }
+
+    pub fn env_rule(&self) -> &AllowRule<String> {
+        &self.env
+    }
 }
 
 fn push_path_rule(rule: &mut AllowRule<PathBuf>, entry: PathBuf) {

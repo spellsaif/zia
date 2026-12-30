@@ -99,6 +99,26 @@ pub fn install_core(rt: &mut Runtime) {
         })();"#,
     )
     .expect("worker/kv bootstrap must execute cleanly");
+
+    rt.define_global("__ziaEnvGet", 1, zia_env_get);
+    rt.define_global("__ziaEnvHas", 1, zia_env_has);
+    rt.define_global("__ziaEnvToObject", 0, zia_env_to_object);
+    rt.eval_bootstrap(
+        r#"(() => {
+            const envGet = globalThis.__ziaEnvGet;
+            const envHas = globalThis.__ziaEnvHas;
+            const envToObject = globalThis.__ziaEnvToObject;
+            delete globalThis.__ziaEnvGet;
+            delete globalThis.__ziaEnvHas;
+            delete globalThis.__ziaEnvToObject;
+            globalThis.Zia.env = {
+                get: (key) => envGet(key),
+                has: (key) => envHas(key),
+                toObject: () => envToObject(),
+            };
+        })();"#,
+    )
+    .expect("env bootstrap must execute cleanly");
 }
 
 /// Phase 1 coercion: convert all JS arguments to plain Rust text before borrowing host state.
@@ -736,4 +756,81 @@ fn zia_kv_incr(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
         .map(|kv| kv.incr(key.to_string(), delta))
         .unwrap_or(delta);
     Ok(Value::Num(next as f64))
+}
+
+fn coerce_env_key(ctx: &mut Ctx, raw: Option<&Value>, op_name: &str) -> Result<String, Value> {
+    let Some(raw) = raw else {
+        return Err(ctx.make_error("TypeError", format!("{op_name} requires a variable name")));
+    };
+    let key = ctx.coerce_string(raw)?.to_string();
+    if key.is_empty() {
+        return Err(ctx.make_error(
+            "TypeError",
+            format!("{op_name}: environment variable name cannot be empty"),
+        ));
+    }
+    if key.contains('\0') {
+        return Err(ctx.make_error(
+            "TypeError",
+            format!("{op_name}: environment variable name cannot contain NUL"),
+        ));
+    }
+    if key.contains('=') {
+        return Err(ctx.make_error(
+            "TypeError",
+            format!("{op_name}: environment variable name cannot contain '='"),
+        ));
+    }
+    Ok(key)
+}
+
+fn check_env_perm(ctx: &mut Ctx, var: &str) -> Result<(), Value> {
+    let result = ctx
+        .op_state()
+        .get::<Permissions>()
+        .map(|perms| perms.check_env(var))
+        .unwrap_or(Ok(()));
+    result.map_err(|denied| ctx.make_error("Error", denied.to_string()))
+}
+
+fn zia_env_get(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let key = coerce_env_key(ctx, args.first(), "Zia.env.get")?;
+    check_env_perm(ctx, &key)?;
+    Ok(match std::env::var(&key) {
+        Ok(val) => Value::from_string(val),
+        Err(_) => Value::Undefined,
+    })
+}
+
+fn zia_env_has(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let key = coerce_env_key(ctx, args.first(), "Zia.env.has")?;
+    check_env_perm(ctx, &key)?;
+    Ok(Value::Bool(std::env::var_os(&key).is_some()))
+}
+
+fn zia_env_to_object(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let entries: Vec<(String, String)> = {
+        let Some(perms) = ctx.op_state().get::<Permissions>() else {
+            return Ok(Value::Obj(ctx.new_object()));
+        };
+        match perms.env_rule() {
+            zia_core::permissions::AllowRule::All => std::env::vars().collect(),
+            zia_core::permissions::AllowRule::None => {
+                let denied = zia_core::permissions::PermissionDenied {
+                    capability: "env",
+                    target: "*".to_string(),
+                };
+                return Err(ctx.make_error("Error", denied.to_string()));
+            }
+            zia_core::permissions::AllowRule::List(allowed) => allowed
+                .iter()
+                .filter_map(|key| std::env::var(key).ok().map(|val| (key.clone(), val)))
+                .collect(),
+        }
+    };
+    let obj = Value::Obj(ctx.new_object());
+    for (k, v) in entries {
+        ctx.member_set(&obj, &k, Value::from_string(v))?;
+    }
+    Ok(obj)
 }
