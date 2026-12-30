@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use zia_core::{
     bind_reuseport_listener, cancel_fetch, cancel_timer, close_http_server, create_deferred,
-    fill_random_bytes, load_tls_acceptor_from_paths, normalize_tls_domain, reply_http_request,
-    schedule_timer, spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat,
-    spawn_write_file, start_http_server, take_http_request_headers, ConsoleState, Ctx,
-    HttpRequestId, HttpResponse, Permissions, PromiseId, Runtime, ServerId, SharedKv, TimerId,
-    Value, WorkerInfo,
+    digest_bytes, fill_random_bytes, hmac_sign, hmac_verify, load_tls_acceptor_from_paths,
+    normalize_tls_domain, reply_http_request, schedule_timer, spawn_fetch_http, spawn_read_file,
+    spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
+    take_http_request_headers, ConsoleState, Ctx, HttpRequestId, HttpResponse, MonotonicClock,
+    Permissions, PromiseId, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
@@ -127,6 +127,13 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaRandomBytes", 1, zia_crypto_random_bytes);
     rt.eval_bootstrap(include_str!("crypto.js"))
         .expect("crypto.js bootstrap must execute cleanly");
+
+    rt.define_global("__ziaPerfNow", 0, zia_performance_now);
+    rt.define_global("__ziaSubtleDigest", 2, zia_subtle_digest);
+    rt.define_global("__ziaHmacSign", 3, zia_hmac_sign);
+    rt.define_global("__ziaHmacVerify", 4, zia_hmac_verify);
+    rt.eval_bootstrap(include_str!("web_apis.js"))
+        .expect("web_apis.js bootstrap must execute cleanly");
 }
 
 /// Phase 1 coercion: convert all JS arguments to plain Rust text before borrowing host state.
@@ -875,4 +882,56 @@ fn zia_crypto_random_bytes(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Resul
         fill_random_bytes(&mut buf).map_err(|msg| ctx.make_error("Error", msg))?;
     }
     ctx.make_uint8array_fast(&buf)
+}
+
+fn zia_performance_now(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let ms = ctx
+        .op_state()
+        .get::<MonotonicClock>()
+        .map(MonotonicClock::elapsed_ms)
+        .unwrap_or(0.0);
+    Ok(Value::Num(ms))
+}
+
+fn extract_view_bytes(ctx: &mut Ctx, raw: Option<&Value>, op_name: &str) -> Result<Vec<u8>, Value> {
+    let Some(val) = raw else {
+        return Err(ctx.make_error("TypeError", format!("{op_name} requires a BufferSource")));
+    };
+    if let Some(bytes) = ctx.uint8array_bytes(val) {
+        return Ok(bytes.into_owned());
+    }
+    if let Some(bytes) = ctx.typed_array_bytes(val) {
+        return Ok(bytes);
+    }
+    Err(ctx.make_error("TypeError", format!("{op_name} requires a BufferSource")))
+}
+
+fn zia_subtle_digest(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let alg = ctx
+        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
+        .to_string();
+    let data = extract_view_bytes(ctx, args.get(1), "crypto.subtle.digest")?;
+    let out = digest_bytes(&alg, &data).map_err(|msg| ctx.make_error("Error", msg))?;
+    ctx.make_uint8array_fast(&out)
+}
+
+fn zia_hmac_sign(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let hash = ctx
+        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
+        .to_string();
+    let key = extract_view_bytes(ctx, args.get(1), "crypto.subtle.sign")?;
+    let data = extract_view_bytes(ctx, args.get(2), "crypto.subtle.sign")?;
+    let out = hmac_sign(&hash, &key, &data).map_err(|msg| ctx.make_error("Error", msg))?;
+    ctx.make_uint8array_fast(&out)
+}
+
+fn zia_hmac_verify(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let hash = ctx
+        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
+        .to_string();
+    let key = extract_view_bytes(ctx, args.get(1), "crypto.subtle.verify")?;
+    let sig = extract_view_bytes(ctx, args.get(2), "crypto.subtle.verify")?;
+    let data = extract_view_bytes(ctx, args.get(3), "crypto.subtle.verify")?;
+    let ok = hmac_verify(&hash, &key, &sig, &data).map_err(|msg| ctx.make_error("Error", msg))?;
+    Ok(Value::Bool(ok))
 }

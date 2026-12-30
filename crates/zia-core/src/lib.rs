@@ -474,6 +474,7 @@ impl Runtime {
             state.put(config.worker);
             state.put(config.kv);
             state.put(MemoryGovernor::default());
+            state.put(MonotonicClock(Instant::now()));
         }
 
         Self {
@@ -967,6 +968,51 @@ pub fn new_default_engine() -> Engine {
     let mut engine = Engine::new();
     engine.set_tier(Tier::Bytecode);
     engine
+}
+
+/// Monotonic origin timestamp stored in `OpState` to back `performance.now()`.
+#[derive(Debug, Clone, Copy)]
+pub struct MonotonicClock(Instant);
+
+impl MonotonicClock {
+    pub fn elapsed_ms(&self) -> f64 {
+        self.0.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
+/// Computes a Web Crypto digest (`SHA-1`, `SHA-256`, `SHA-384`, `SHA-512`) using `ring`.
+pub fn digest_bytes(algorithm: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    let alg = match algorithm {
+        "SHA-1" => &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        "SHA-256" => &ring::digest::SHA256,
+        "SHA-384" => &ring::digest::SHA384,
+        "SHA-512" => &ring::digest::SHA512,
+        other => return Err(format!("Unsupported digest algorithm: {other}")),
+    };
+    Ok(ring::digest::digest(alg, data).as_ref().to_vec())
+}
+
+fn hmac_algorithm(hash: &str) -> Result<ring::hmac::Algorithm, String> {
+    match hash {
+        "SHA-256" => Ok(ring::hmac::HMAC_SHA256),
+        "SHA-384" => Ok(ring::hmac::HMAC_SHA384),
+        "SHA-512" => Ok(ring::hmac::HMAC_SHA512),
+        other => Err(format!("Unsupported HMAC hash: {other}")),
+    }
+}
+
+/// Computes an HMAC signature using `ring`.
+pub fn hmac_sign(hash: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let alg = hmac_algorithm(hash)?;
+    let signing_key = ring::hmac::Key::new(alg, key);
+    Ok(ring::hmac::sign(&signing_key, data).as_ref().to_vec())
+}
+
+/// Verifies an HMAC signature in constant time using `ring`.
+pub fn hmac_verify(hash: &str, key: &[u8], signature: &[u8], data: &[u8]) -> Result<bool, String> {
+    let alg = hmac_algorithm(hash)?;
+    let verify_key = ring::hmac::Key::new(alg, key);
+    Ok(ring::hmac::verify(&verify_key, data, signature).is_ok())
 }
 
 #[cfg(test)]
