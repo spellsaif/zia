@@ -756,6 +756,14 @@ fn format_value_lossy(ctx: &mut Ctx, value: &Value) -> String {
     }
 }
 
+/// Fills `buf` with cryptographically secure random bytes from the OS CSPRNG.
+pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    rng.fill(buf)
+        .map_err(|_| "OS CSPRNG failed to generate random bytes".to_string())
+}
+
 /// Creates a fresh `lumen` engine configured with Zia's safe default tier (bytecode).
 pub fn new_default_engine() -> Engine {
     let mut engine = Engine::new();

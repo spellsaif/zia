@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use zia_core::{
     bind_reuseport_listener, cancel_fetch, cancel_timer, close_http_server, create_deferred,
+    fill_random_bytes,
     load_tls_acceptor_from_paths, normalize_tls_domain, reply_http_request, schedule_timer,
     spawn_fetch_http, spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file,
     start_http_server, take_http_request_headers, ConsoleState, Ctx, HttpRequestId, HttpResponse,
@@ -122,6 +123,10 @@ pub fn install_core(rt: &mut Runtime) {
         })();"#,
     )
     .expect("env bootstrap must execute cleanly");
+
+    rt.define_global("__ziaRandomBytes", 1, zia_crypto_random_bytes);
+    rt.eval_bootstrap(include_str!("crypto.js"))
+        .expect("crypto.js bootstrap must execute cleanly");
 }
 
 /// Phase 1 coercion: convert all JS arguments to plain Rust text before borrowing host state.
@@ -848,4 +853,26 @@ fn zia_env_to_object(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Val
         ctx.member_set(&obj, &k, Value::from_string(v))?;
     }
     Ok(obj)
+}
+
+const MAX_RANDOM_BYTES: usize = 65_536;
+
+fn zia_crypto_random_bytes(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let raw_len = args
+        .first()
+        .map(|v| ctx.coerce_number(v))
+        .transpose()?
+        .unwrap_or(f64::NAN);
+    if !raw_len.is_finite() || raw_len < 0.0 || (raw_len as usize) > MAX_RANDOM_BYTES {
+        return Err(ctx.make_error(
+            "RangeError",
+            format!("random bytes length must be between 0 and {MAX_RANDOM_BYTES}"),
+        ));
+    }
+    let len = raw_len.trunc() as usize;
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        fill_random_bytes(&mut buf).map_err(|msg| ctx.make_error("Error", msg))?;
+    }
+    ctx.make_uint8array_fast(&buf)
 }
