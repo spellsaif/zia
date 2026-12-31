@@ -127,3 +127,44 @@ fn event_fast_path_preserves_dispatch_rules() {
         "#,
     );
 }
+
+#[test]
+fn compact_listener_slot_transitions() {
+    contract(
+        r#"
+        const t = new EventTarget();
+        let log = "";
+        const second = () => { log += "second"; };
+        const third = () => { log += "third"; };
+        const late = () => { log += "late"; };
+        t.addEventListener("x", () => {
+            log += "first";
+            t.removeEventListener("x", second);
+            t.removeEventListener("x", third);
+            t.addEventListener("x", late);
+        }, {once:true});
+        t.addEventListener("x", second);
+        t.addEventListener("x", third);
+        t.dispatchEvent(new Event("x"));
+        if (log !== "first") throw new Error("snapshot after slot collapse");
+        t.dispatchEvent(new Event("x"));
+        if (log !== "firstlate") throw new Error("single slot after collapse");
+        t.removeEventListener("x", late);
+        t.dispatchEvent(new Event("x"));
+        if (log !== "firstlate") throw new Error("empty slot");
+        const c = new AbortController();
+        t.addEventListener("x", second, {signal:c.signal});
+        t.addEventListener("x", third);
+        c.abort("stop");
+        t.dispatchEvent(new Event("x"));
+        if (log !== "firstlatethird") throw new Error("signal removes one entry");
+        t.removeEventListener("x", third);
+        const capture = () => { log += "capture"; };
+        t.addEventListener("x", capture, true);
+        t.addEventListener("x", capture);
+        t.removeEventListener("x", capture, true);
+        t.dispatchEvent(new Event("x"));
+        if (log !== "firstlatethirdcapture") throw new Error("capture identity");
+        "#,
+    );
+}
