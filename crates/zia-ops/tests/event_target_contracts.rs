@@ -93,3 +93,37 @@ fn abort_signal_event_target_contract() {
         "#,
     );
 }
+
+#[test]
+fn event_fast_path_preserves_dispatch_rules() {
+    contract(
+        r#"
+        const t = new EventTarget();
+        let log = "";
+        const late = () => { log += "late"; };
+        t.addEventListener("x", () => {
+            log += "first";
+            t.addEventListener("x", late);
+        }, {once:true});
+        t.dispatchEvent(new Event("x"));
+        if (log !== "first") throw new Error("new listener in current phase");
+        t.dispatchEvent(new Event("x"));
+        if (log !== "firstlate") throw new Error("late listener on next dispatch");
+        const c = new EventTarget();
+        c.addEventListener("x", () => {
+            log += "capture";
+            c.addEventListener("x", () => { log += "bubble"; });
+        }, {capture:true, once:true});
+        c.dispatchEvent(new Event("x"));
+        if (log !== "firstlatecapturebubble") throw new Error("capture phase visibility");
+        const a = new AbortController();
+        const b = new EventTarget();
+        const fn = () => { log += "bad"; };
+        b.addEventListener("x", fn, {signal:a.signal});
+        b.removeEventListener("x", fn);
+        a.abort();
+        b.dispatchEvent(new Event("x"));
+        if (log !== "firstlatecapturebubble") throw new Error("removed signal listener");
+        "#,
+    );
+}
