@@ -77,7 +77,7 @@ pub fn install_core(rt: &mut Runtime) {
     eval_snap!(rt, "form_data");
     rt.define_global("__ziaUrlParse", 2, zia_url_parse);
     rt.define_global("__ziaUtf8Encode", 1, zia_utf8_encode);
-    rt.define_global("__ziaUtf8Decode", 3, zia_utf8_decode);
+    rt.define_global("__ziaUtf8Decode", 2, zia_utf8_decode);
     rt.define_global("__ziaHttpRequestHeaders", 1, zia_http_request_headers);
     eval_snap!(rt, "web_http");
 
@@ -431,13 +431,22 @@ fn zia_utf8_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
     let Some(raw) = args.first() else {
         return Ok(Value::Str("".into()));
     };
-    let fatal = matches!(args.get(1), Some(Value::Bool(true)));
-    let strip_bom = matches!(args.get(2), Some(Value::Bool(true)));
+    // Internal decode mode: fatal (1), strip BOM (2), probe typed view (4).
+    // Calls from HTTP helpers omit the mode and retain their raw lossy behavior.
+    let mode = match args.get(1) {
+        Some(Value::Num(mode)) => *mode as u8,
+        _ => 0,
+    };
+    let fatal = mode & 1 != 0;
+    let strip_bom = mode & 2 != 0;
     // No host state mutation or JS execution while borrowing the view.
     let decoded = if let Some(bytes) = ctx.uint8array_bytes(raw) {
         decode_utf8(&bytes, fatal, strip_bom)
     } else if let Some(bytes) = ctx.typed_array_bytes(raw) {
         decode_utf8(&bytes, fatal, strip_bom)
+    } else if mode & 4 != 0 {
+        // Let the JS wrapper normalize ArrayBuffer/DataView or reject invalid input.
+        return Ok(Value::Undefined);
     } else {
         return Err(ctx.make_error("TypeError", "TextDecoder.decode requires a TypedArray"));
     };
