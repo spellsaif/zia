@@ -196,6 +196,10 @@ async fn handle_h2_stream(
             body,
             ..
         } => send_h2_stream_response(&mut respond, status, headers, body).await,
+        HttpReply::WsUpgrade { .. } => send_h2_response(
+            &mut respond,
+            HttpResponse::bad_request("WebSocket upgrade requires HTTP/1.1".to_string()),
+        ),
     }
 }
 
