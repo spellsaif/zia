@@ -26,7 +26,7 @@ Installed in an isolated temp project and executed with `target/release/zia run`
 
 - `URL`, `URLSearchParams`, `Headers` (incl. `getSetCookie()`), `Request`, `Response` (incl. `.blob()`, `.formData()`), `fetch()` (`http://` & `https://`)
 - `TextEncoder`, `TextDecoder`, `atob`, `btoa`, `performance.now()`, `structuredClone`
-- `AbortController`, `AbortSignal`, `DOMException` (with in-flight `fetch()` cancellation)
+- `AbortController`, `AbortSignal`, `DOMException` (with in-flight `fetch()` cancellation); `Event`, `EventTarget`, `CustomEvent` (standalone targets, no DOM tree)
 - `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoderStream`, `TextDecoderStream` (plus chunked HTTP/1.1 & native HTTP/2 streaming in `Zia.serve`)
 - `Blob`, `File`, `FormData` (RFC 7578 `multipart/form-data` & `application/x-www-form-urlencoded`, bounded to `16 MiB` / `1024` parts)
 - `crypto.randomUUID()`, `crypto.getRandomValues()`, `CryptoKey`, `crypto.subtle` (`digest`, `generateKey`, `importKey`/`exportKey` for `raw`/`pkcs8`/`jwk`, `sign`/`verify` for `HMAC`, `ECDSA` P-256/P-384, and `Ed25519` via `ring`)
@@ -34,7 +34,7 @@ Installed in an isolated temp project and executed with `target/release/zia run`
 
 ## Known Gaps / Post-`v0.1.0`
 
-- `Event` / `EventTarget` / `CustomEvent`
+- Browser DOM event propagation and global error-event reporting are not implemented.
 - `wss://` / TLS WebSocket upgrades (currently plaintext TCP only)
 - Streaming outbound `fetch()` response bodies (currently buffered)
 - `TextDecoder` `{ stream: true }` multi-byte UTF-8 state across split chunk boundaries
