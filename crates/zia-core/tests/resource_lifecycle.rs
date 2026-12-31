@@ -7,7 +7,9 @@ fn queue_cancelled_fetch(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result
     spawn_fetch_http(
         ctx,
         id,
-        "127.0.0.1:1".parse().expect("loopback address"),
+        "127.0.0.1:1"
+            .parse::<std::net::SocketAddr>()
+            .expect("loopback address"),
         "POST".to_string(),
         "/".to_string(),
         "127.0.0.1:1".to_string(),
