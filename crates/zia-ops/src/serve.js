@@ -116,11 +116,16 @@
         if (value === undefined || value === null) continue;
         const bytes = toStreamBytes(value);
         if (bytes.byteLength === 0) continue;
-        if (!httpStreamChunk(requestId, bytes)) {
-          try {
-            await reader.cancel();
-          } catch (_) {}
-          return;
+        // Bound the native queue independently of the application stream's chunk size.
+        for (let offset = 0; offset < bytes.byteLength; offset += 65536) {
+          const part = bytes.subarray(offset, Math.min(offset + 65536, bytes.byteLength));
+          if (!(await httpStreamChunk(requestId, part))) {
+            httpStreamAbort(requestId);
+            try {
+              await reader.cancel();
+            } catch (_) {}
+            return;
+          }
         }
       }
     } catch (_) {
