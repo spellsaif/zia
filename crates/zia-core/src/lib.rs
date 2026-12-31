@@ -11,6 +11,28 @@ use std::time::{Duration, Instant};
 
 pub use lumen::bytecode::Tier;
 pub use lumen::embed::{Ctx, NativeFn, OpState, Value};
+
+/// Convert an engine string to scalar text at the UTF-8 API boundary.
+/// Lumen reserves plane-16 code points for isolated UTF-16 surrogate units.
+pub fn engine_to_scalar_string(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.as_bytes().contains(&0xf4) {
+        std::borrow::Cow::Owned(String::from_utf16_lossy(&lumen::embed::string_utf16_units(
+            text,
+        )))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Encode native scalar text in Lumen's internal string representation.
+pub fn scalar_to_engine_string(text: String) -> String {
+    if text.as_bytes().contains(&0xf4) {
+        let units: Vec<_> = text.encode_utf16().collect();
+        lumen::embed::string_from_utf16(&units)
+    } else {
+        text
+    }
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub use lumen::fastalloc::ClassAlloc;
 pub use lumen::{Completion, EmbeddedIndex, Engine, ParseError};
