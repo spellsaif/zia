@@ -18,7 +18,7 @@ use lumen::embed::{Ctx, Value};
 
 use crate::h2_server::{serve_h2_connection, TokioIo, H2_PREFACE};
 use crate::http::{
-    parse_http_request, parse_http_response, serialize_http_request, serialize_http_response_into,
+    parse_http_request, serialize_http_request, serialize_http_response_into,
     serialize_http_stream_head_into, HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES,
 };
 use crate::promise::{HostValue, PromiseId, PromiseTable};
@@ -671,6 +671,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsH
         };
 
         let _req_guard = queue.begin_request();
+        let head_request = parsed.method == "HEAD";
         let keep_alive = parsed.keep_alive && !queue.is_draining();
         reply.reset();
         queue.push_stream_event(CompletionEvent::HandleHttpRequest {
@@ -682,7 +683,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsH
         match reply.wait_reply().await {
             HttpReply::Buffered(response) => {
                 let keep_alive = keep_alive && !queue.is_draining();
-                serialize_http_response_into(&mut wire, &response, keep_alive);
+                crate::http::serialize_response(&mut wire, &response, keep_alive, head_request);
                 let BufResult(write_res, buf) = stream.write_all(wire).await;
                 wire = buf;
                 if wire.capacity() > 64 * 1024 {
@@ -703,6 +704,25 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsH
                 body,
             } => {
                 let keep_alive = keep_alive && !queue.is_draining();
+                if head_request
+                    || crate::http::no_content(status)
+                    || !crate::http::valid_head(&status_text, &headers)
+                {
+                    body.abort();
+                    let response = HttpResponse {
+                        status,
+                        status_text,
+                        headers,
+                        body: Vec::new(),
+                    };
+                    crate::http::serialize_response(&mut wire, &response, keep_alive, head_request);
+                    let BufResult(result, buf) = stream.write_all(wire).await;
+                    wire = buf;
+                    if result.is_err() || stream.flush().await.is_err() || !keep_alive {
+                        return;
+                    }
+                    continue;
+                }
                 serialize_http_stream_head_into(
                     &mut wire,
                     status,
@@ -1037,7 +1057,11 @@ pub fn spawn_command(
         } => {
             io_rt
                 .spawn(async move {
-                    let key = match generate_client_key() {
+                    let key = match if crate::http::valid_target(&host_header) && crate::http::valid_target(&path) {
+                        generate_client_key()
+                    } else {
+                        Err("invalid WebSocket request target".to_string())
+                    } {
                         Ok(k) => k,
                         Err(msg) => {
                             queue.push_stream_event(CompletionEvent::WsEvent {
@@ -1179,6 +1203,7 @@ pub fn spawn_command(
 async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     req_bytes: Vec<u8>,
+    head_request: bool,
 ) -> Result<HostValue, String> {
     let BufResult(write_res, _) = stream.write_all(req_bytes).await;
     write_res.map_err(|err| format!("fetch write failed: {err}"))?;
@@ -1187,6 +1212,7 @@ async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map_err(|err| format!("fetch flush failed: {err}"))?;
 
+    let parse_http_response = |bytes: &[u8]| crate::http::parse_response(bytes, head_request);
     let max_total = MAX_HEADER_BYTES + MAX_BODY_BYTES;
     let mut raw = Vec::new();
     let mut scratch = vec![0u8; 8192];
@@ -1225,19 +1251,22 @@ async fn run_http_fetch(
     body: &[u8],
     tls: Option<(TlsConnector, String)>,
 ) -> Result<HostValue, String> {
+    let req_bytes = serialize_http_request(method, target, host_header, headers, body);
+    if req_bytes.is_empty() {
+        return Err("invalid HTTP request fields".into());
+    }
     let stream = compio::net::TcpStream::connect(addr.as_str())
         .await
         .map_err(|err| format!("fetch connect to {addr} failed: {err}"))?;
-    let req_bytes = serialize_http_request(method, target, host_header, headers, body);
 
     if let Some((connector, domain)) = tls {
         let tls_stream = connector
             .connect(&domain, stream)
             .await
             .map_err(|err| format!("TLS handshake failed for {domain}: {err}"))?;
-        exchange_http(tls_stream, req_bytes).await
+        exchange_http(tls_stream, req_bytes, method == "HEAD").await
     } else {
-        exchange_http(stream, req_bytes).await
+        exchange_http(stream, req_bytes, method == "HEAD").await
     }
 }
 

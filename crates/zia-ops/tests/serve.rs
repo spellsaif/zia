@@ -375,3 +375,29 @@ fn zia_serve_handles_pipelined_keepalive_and_large_then_small_responses() {
     assert!(h3.to_ascii_lowercase().contains("x-req: 3\r\n"), "{h3:?}");
     assert_eq!(b3, b"tiny");
 }
+
+#[test]
+fn head_sends_headers_without_response_bytes() {
+    let (mut rt, rx) = runtime_with_ready_channel();
+    let client = thread::spawn(move || {
+        let port = rx.recv().unwrap();
+        send_http(
+            port,
+            b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+    });
+    rt.eval_script(
+        r#"
+        const server = Zia.serve({hostname:"127.0.0.1", port:0}, () => {
+            setTimeout(() => server.close(), 5);
+            return new Response("hello");
+        });
+        console.log("PORT:" + server.port);
+        "#,
+    )
+    .unwrap();
+    let response = client.join().unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.to_ascii_lowercase().contains("content-length: 5"));
+    assert!(response.ends_with("\r\n\r\n"));
+}

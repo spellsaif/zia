@@ -130,6 +130,7 @@ async fn handle_h2_stream(
 ) {
     let (parts, mut body_stream) = request.into_parts();
     let method = parts.method.as_str().to_string();
+    let head = method == "HEAD";
     let target = parts
         .uri
         .path_and_query()
@@ -165,7 +166,7 @@ async fn handle_h2_stream(
                 headers: vec![("content-type".to_string(), "text/plain".to_string())],
                 body: b"request body exceeds maximum allowed size".to_vec(),
             };
-            send_h2_response(&mut respond, too_large);
+            send_h2_response(&mut respond, too_large, head);
             return;
         }
         let len = chunk.len();
@@ -189,16 +190,17 @@ async fn handle_h2_stream(
     });
 
     match reply.wait_reply().await {
-        HttpReply::Buffered(response) => send_h2_response(&mut respond, response),
+        HttpReply::Buffered(response) => send_h2_response(&mut respond, response, head),
         HttpReply::Stream {
             status,
             headers,
             body,
             ..
-        } => send_h2_stream_response(&mut respond, status, headers, body).await,
+        } => send_h2_stream_response(&mut respond, status, headers, body, head).await,
         HttpReply::WsUpgrade { .. } => send_h2_response(
             &mut respond,
             HttpResponse::bad_request("WebSocket upgrade requires HTTP/1.1".to_string()),
+            head,
         ),
     }
 }
@@ -208,6 +210,7 @@ async fn send_h2_stream_response(
     status_code: u16,
     headers: Vec<(String, String)>,
     body: Rc<HttpStreamBody>,
+    head: bool,
 ) {
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = Response::builder().status(status);
@@ -226,6 +229,11 @@ async fn send_h2_stream_response(
         body.abort();
         return;
     };
+    if head || crate::http::no_content(status_code) {
+        body.abort();
+        let _ = respond.send_response(h2_resp, true);
+        return;
+    }
     let Ok(mut send_stream) = respond.send_response(h2_resp, false) else {
         body.abort();
         return;
@@ -266,17 +274,21 @@ async fn send_h2_stream_response(
     }
 }
 
-fn send_h2_response(respond: &mut h2::server::SendResponse<Bytes>, response: HttpResponse) {
+fn send_h2_response(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    response: HttpResponse,
+    head: bool,
+) {
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = Response::builder().status(status);
-    let mut has_content_length = false;
+    let no_content = crate::http::no_content(response.status);
 
     for (k, v) in &response.headers {
         if is_forbidden_h2_header(k) {
             continue;
         }
         if k.eq_ignore_ascii_case("content-length") {
-            has_content_length = true;
+            continue;
         }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes()),
@@ -286,7 +298,7 @@ fn send_h2_response(respond: &mut h2::server::SendResponse<Bytes>, response: Htt
         }
     }
 
-    if !has_content_length && !response.body.is_empty() {
+    if !no_content && !response.body.is_empty() {
         builder = builder.header("content-length", response.body.len().to_string());
     }
 
@@ -294,7 +306,7 @@ fn send_h2_response(respond: &mut h2::server::SendResponse<Bytes>, response: Htt
         return;
     };
 
-    let end_stream = response.body.is_empty();
+    let end_stream = head || no_content || response.body.is_empty();
     let Ok(mut send_stream) = respond.send_response(h2_resp, end_stream) else {
         return;
     };
