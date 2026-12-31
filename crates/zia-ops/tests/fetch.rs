@@ -199,3 +199,43 @@ fn fetch_rejects_unsupported_scheme_and_connection_refused() {
 
     assert_eq!(out.stdout(), vec!["ftp:true"]);
 }
+
+#[test]
+fn public_abort_events_do_not_control_inflight_fetch() {
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.eval_script(
+        r#"
+        (async () => {
+            let arrived, completed;
+            const entered = new Promise(resolve => { arrived = resolve; });
+            const finished = new Promise(resolve => { completed = resolve; });
+            const srv = Zia.serve({hostname:"127.0.0.1", port:0}, async () => {
+                arrived();
+                await new Promise(resolve => setTimeout(resolve, 20));
+                completed();
+                return new Response("done");
+            });
+            try {
+                const c = new AbortController();
+                const pending = fetch("http://127.0.0.1:" + srv.port, {signal:c.signal})
+                    .then(() => ({resolved:true}), reason => ({resolved:false, reason}));
+                await entered;
+                c.signal.dispatchEvent(new Event("abort"));
+                if (c.signal.aborted) throw new Error("synthetic event marked signal aborted");
+                c.signal.addEventListener("abort", e => e.stopImmediatePropagation());
+                const reason = {tag:"stop"};
+                c.abort(reason);
+                const result = await pending;
+                if (result.resolved || result.reason !== reason)
+                    throw new Error("public dispatch interfered with internal cancellation");
+                await finished;
+                console.log("abort-separated");
+            } finally {
+                srv.close();
+            }
+        })();
+        "#,
+    )
+    .expect("public abort events must not control native fetching");
+    assert_eq!(out.stdout(), vec!["abort-separated"]);
+}
