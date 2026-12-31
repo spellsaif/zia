@@ -1330,7 +1330,7 @@ pub fn reply_http_stream_start(
     true
 }
 
-/// Queues a single bounded chunk and resolves when native capacity becomes available.
+/// Admits a bounded chunk immediately or returns a promise for native capacity.
 pub fn reply_http_stream_chunk(
     ctx: &mut Ctx,
     request_id: HttpRequestId,
@@ -1351,6 +1351,12 @@ pub fn reply_http_stream_chunk(
     }
     if chunk.len() > HttpStreamBody::MAX_CHUNK_BYTES {
         return Err(ctx.make_error("RangeError", "HTTP stream chunk exceeds native capacity"));
+    }
+    // The worker owns both sides of this queue. Admit immediately when there
+    // is room; only allocate a promise and I/O task for real backpressure.
+    let has_capacity = body.chunks.borrow().is_empty();
+    if has_capacity {
+        return Ok(Value::Bool(body.push_chunk(chunk)));
     }
     let (id, promise) = create_deferred(ctx)?;
     ctx.op_state()
