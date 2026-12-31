@@ -18,8 +18,9 @@ use lumen::embed::{Ctx, Value};
 
 use crate::h2_server::{serve_h2_connection, TokioIo, H2_PREFACE};
 use crate::http::{
-    parse_http_request, serialize_http_request, serialize_http_response_into,
-    serialize_http_stream_head_into, HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES,
+    has_complete_headers, parse_http_request, poll_response_head, serialize_http_request,
+    serialize_http_response_into, serialize_http_stream_head_into, ChunkDecoder, HeadPoll,
+    HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES,
 };
 use crate::promise::{HostValue, PromiseId, PromiseTable};
 use crate::tls;
@@ -27,6 +28,47 @@ use crate::ws::{
     compute_accept_key, drive_ws_connection, generate_client_key, parse_upgrade_response,
     serialize_upgrade_response, WsEvent, WsId, WsOutMsg, WsSender,
 };
+
+/// Maximum concurrent accepted connections per worker isolate.
+pub const MAX_CONNECTIONS_PER_WORKER: usize = 4096;
+/// Maximum time an idle keep-alive connection waits for the next request to begin.
+const IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time to receive a complete HTTP request header section once bytes arrive.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time to finish receiving an HTTP request body after headers complete.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time allowed for an inbound or outbound TLS handshake.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time allowed for an outbound `fetch()` TCP connection attempt.
+const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time allowed for an outbound `fetch()` request/response exchange.
+const FETCH_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on skipped `1xx` interim responses in a single `fetch()`.
+const MAX_INTERIM_RESPONSES: usize = 8;
+
+/// Worker-local RAII guard releasing an active connection slot on drop.
+struct ConnectionGuard {
+    active: Rc<Cell<usize>>,
+}
+
+impl ConnectionGuard {
+    fn try_acquire(active: &Rc<Cell<usize>>, limit: usize) -> Option<Self> {
+        let count = active.get();
+        if count >= limit {
+            return None;
+        }
+        active.set(count + 1);
+        Some(Self {
+            active: Rc::clone(active),
+        })
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.active.set(self.active.get().saturating_sub(1));
+    }
+}
 
 /// Monotonic, never-reused identifier for a scheduled timer (starts at 1).
 pub type TimerId = u64;
@@ -647,9 +689,21 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsH
                     pending.drain(..cursor);
                     cursor = 0;
                 }
+                let deadline = if pending.is_empty() {
+                    IDLE_KEEPALIVE_TIMEOUT
+                } else if has_complete_headers(&pending) {
+                    BODY_READ_TIMEOUT
+                } else {
+                    HEADER_READ_TIMEOUT
+                };
                 scratch.clear();
                 scratch.resize(8192, 0);
-                let BufResult(res, buf) = stream.read(scratch).await;
+                let Ok(BufResult(res, buf)) =
+                    compio::time::timeout(deadline, stream.read(scratch)).await
+                else {
+                    let _ = stream.shutdown().await;
+                    return;
+                };
                 scratch = buf;
                 match res {
                     Ok(0) | Err(_) => return,
@@ -820,7 +874,12 @@ async fn dispatch_plaintext_connection(
     while pending.len() < H2_PREFACE.len() {
         scratch.clear();
         scratch.resize(8192, 0);
-        let BufResult(res, buf) = stream.read(scratch).await;
+        let Ok(BufResult(res, buf)) =
+            compio::time::timeout(HEADER_READ_TIMEOUT, stream.read(scratch)).await
+        else {
+            let _ = stream.shutdown().await;
+            return;
+        };
         scratch = buf;
         match res {
             Ok(0) | Err(_) => return,
@@ -955,6 +1014,7 @@ pub fn spawn_command(
                     let Ok(tcp_listener) = compio::net::TcpListener::from_std(listener) else {
                         return;
                     };
+                    let active_conns = Rc::new(Cell::new(0usize));
                     while !closed.get() {
                         let token = compio::runtime::CancelToken::new();
                         *accept_cancel.borrow_mut() = Some(token.clone());
@@ -966,11 +1026,24 @@ pub fn spawn_command(
                                 if closed.get() {
                                     break;
                                 }
+                                let Some(_conn_guard) = ConnectionGuard::try_acquire(
+                                    &active_conns,
+                                    MAX_CONNECTIONS_PER_WORKER,
+                                ) else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let q = Rc::clone(&queue);
                                 let acceptor = tls_acceptor.clone();
                                 compio::runtime::spawn(async move {
+                                    let _conn_guard = _conn_guard;
                                     if let Some(acceptor) = acceptor {
-                                        let Ok(tls_stream) = acceptor.accept(stream).await else {
+                                        let Ok(Ok(tls_stream)) = compio::time::timeout(
+                                            TLS_HANDSHAKE_TIMEOUT,
+                                            acceptor.accept(stream),
+                                        )
+                                        .await
+                                        else {
                                             return;
                                         };
                                         if tls_stream.negotiated_alpn().as_deref()
@@ -1212,33 +1285,154 @@ async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map_err(|err| format!("fetch flush failed: {err}"))?;
 
-    let parse_http_response = |bytes: &[u8]| crate::http::parse_response(bytes, head_request);
-    let max_total = MAX_HEADER_BYTES + MAX_BODY_BYTES;
     let mut raw = Vec::new();
     let mut scratch = vec![0u8; 8192];
-    loop {
+    let mut head = None;
+    let mut interim_count = 0usize;
+    let mut eof = false;
+
+    let final_head = loop {
+        loop {
+            match poll_response_head(&raw, eof)? {
+                HeadPoll::NeedMore => break,
+                HeadPoll::Interim(consumed) => {
+                    interim_count += 1;
+                    if interim_count > MAX_INTERIM_RESPONSES {
+                        return Err("too many interim HTTP responses".to_string());
+                    }
+                    raw.drain(..consumed);
+                }
+                HeadPoll::Final(parsed) => {
+                    head = Some(parsed);
+                    break;
+                }
+            }
+        }
+        if let Some(parsed) = head.take() {
+            break parsed;
+        }
+        if eof {
+            return Err("incomplete HTTP response headers".to_string());
+        }
         scratch.clear();
         scratch.resize(8192, 0);
         let BufResult(read_res, buf) = stream.read(scratch).await;
         scratch = buf;
         match read_res {
-            Ok(0) => break,
+            Ok(0) => eof = true,
             Ok(n) => {
-                if raw.len().saturating_add(n) > max_total {
-                    return Err("fetch response exceeds maximum allowed size".to_string());
-                }
                 raw.extend_from_slice(&scratch[..n]);
             }
             Err(err) => return Err(format!("fetch read failed: {err}")),
         }
+    };
+
+    if head_request || crate::http::no_content(final_head.status) {
+        return Ok(HostValue::Object(vec![
+            (
+                "status".to_string(),
+                HostValue::Num(final_head.status as f64),
+            ),
+            (
+                "statusText".to_string(),
+                HostValue::Str(final_head.status_text),
+            ),
+            (
+                "headers".to_string(),
+                HostValue::HeaderPairs(final_head.headers),
+            ),
+            ("body".to_string(), HostValue::Bytes(Vec::new())),
+        ]));
     }
 
-    let resp = parse_http_response(&raw)?;
+    if final_head
+        .content_length
+        .is_some_and(|len| len > MAX_BODY_BYTES)
+    {
+        return Err("response body exceeds maximum allowed size".to_string());
+    }
+
+    // Reuse `raw` directly for the body to avoid a second full-body allocation.
+    raw.drain(..final_head.header_bytes);
+
+    let body = if final_head.is_chunked {
+        let mut decoder = ChunkDecoder::default();
+        loop {
+            if let Some(decoded) = decoder.poll(&raw, eof)? {
+                break decoded;
+            }
+            if eof {
+                return Err("incomplete chunked response".to_string());
+            }
+            scratch.clear();
+            scratch.resize(8192, 0);
+            let BufResult(read_res, buf) = stream.read(scratch).await;
+            scratch = buf;
+            match read_res {
+                Ok(0) => eof = true,
+                Ok(n) => {
+                    if raw.len().saturating_add(n) > MAX_BODY_BYTES + MAX_HEADER_BYTES {
+                        return Err("fetch response exceeds maximum allowed size".to_string());
+                    }
+                    raw.extend_from_slice(&scratch[..n]);
+                }
+                Err(err) => return Err(format!("fetch read failed: {err}")),
+            }
+        }
+    } else if let Some(expected_len) = final_head.content_length {
+        while raw.len() < expected_len {
+            if eof {
+                return Err("truncated HTTP response body".to_string());
+            }
+            scratch.clear();
+            scratch.resize(8192, 0);
+            let BufResult(read_res, buf) = stream.read(scratch).await;
+            scratch = buf;
+            match read_res {
+                Ok(0) => eof = true,
+                Ok(n) => raw.extend_from_slice(&scratch[..n]),
+                Err(err) => return Err(format!("fetch read failed: {err}")),
+            }
+        }
+        raw.truncate(expected_len);
+        raw
+    } else {
+        if raw.len() > MAX_BODY_BYTES {
+            return Err("response body exceeds maximum allowed size".to_string());
+        }
+        while !eof {
+            scratch.clear();
+            scratch.resize(8192, 0);
+            let BufResult(read_res, buf) = stream.read(scratch).await;
+            scratch = buf;
+            match read_res {
+                Ok(0) => eof = true,
+                Ok(n) => {
+                    if raw.len().saturating_add(n) > MAX_BODY_BYTES {
+                        return Err("response body exceeds maximum allowed size".to_string());
+                    }
+                    raw.extend_from_slice(&scratch[..n]);
+                }
+                Err(err) => return Err(format!("fetch read failed: {err}")),
+            }
+        }
+        raw
+    };
+
     Ok(HostValue::Object(vec![
-        ("status".to_string(), HostValue::Num(resp.status as f64)),
-        ("statusText".to_string(), HostValue::Str(resp.status_text)),
-        ("headers".to_string(), HostValue::HeaderPairs(resp.headers)),
-        ("body".to_string(), HostValue::Bytes(resp.body)),
+        (
+            "status".to_string(),
+            HostValue::Num(final_head.status as f64),
+        ),
+        (
+            "statusText".to_string(),
+            HostValue::Str(final_head.status_text),
+        ),
+        (
+            "headers".to_string(),
+            HostValue::HeaderPairs(final_head.headers),
+        ),
+        ("body".to_string(), HostValue::Bytes(body)),
     ]))
 }
 
@@ -1255,18 +1449,34 @@ async fn run_http_fetch(
     if req_bytes.is_empty() {
         return Err("invalid HTTP request fields".into());
     }
-    let stream = compio::net::TcpStream::connect(addr.as_str())
-        .await
-        .map_err(|err| format!("fetch connect to {addr} failed: {err}"))?;
+    let stream = compio::time::timeout(
+        FETCH_CONNECT_TIMEOUT,
+        compio::net::TcpStream::connect(addr.as_str()),
+    )
+    .await
+    .map_err(|_| format!("fetch connect to {addr} timed out"))?
+    .map_err(|err| format!("fetch connect to {addr} failed: {err}"))?;
 
+    let head_request = method == "HEAD";
     if let Some((connector, domain)) = tls {
-        let tls_stream = connector
-            .connect(&domain, stream)
-            .await
-            .map_err(|err| format!("TLS handshake failed for {domain}: {err}"))?;
-        exchange_http(tls_stream, req_bytes, method == "HEAD").await
+        let tls_stream =
+            compio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(&domain, stream))
+                .await
+                .map_err(|_| format!("TLS handshake timed out for {domain}"))?
+                .map_err(|err| format!("TLS handshake failed for {domain}: {err}"))?;
+        compio::time::timeout(
+            FETCH_RESPONSE_TIMEOUT,
+            exchange_http(tls_stream, req_bytes, head_request),
+        )
+        .await
+        .map_err(|_| "fetch response timed out".to_string())?
     } else {
-        exchange_http(stream, req_bytes, method == "HEAD").await
+        compio::time::timeout(
+            FETCH_RESPONSE_TIMEOUT,
+            exchange_http(stream, req_bytes, head_request),
+        )
+        .await
+        .map_err(|_| "fetch response timed out".to_string())?
     }
 }
 
@@ -1684,5 +1894,20 @@ mod stream_capacity_tests {
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
         body.abort();
         assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(false)));
+    }
+
+    #[test]
+    fn connection_guard_enforces_cap_and_releases_on_drop() {
+        let active = Rc::new(Cell::new(0));
+        let g1 = ConnectionGuard::try_acquire(&active, 2).expect("first permit");
+        let g2 = ConnectionGuard::try_acquire(&active, 2).expect("second permit");
+        assert!(ConnectionGuard::try_acquire(&active, 2).is_none());
+        assert_eq!(active.get(), 2);
+        drop(g1);
+        assert_eq!(active.get(), 1);
+        let _g3 = ConnectionGuard::try_acquire(&active, 2).expect("reacquired permit");
+        assert_eq!(active.get(), 2);
+        drop(g2);
+        assert_eq!(active.get(), 1);
     }
 }

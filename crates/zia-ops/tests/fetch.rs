@@ -260,3 +260,70 @@ fn fetch_preserves_repeated_headers_through_native_completion() {
     server.join().unwrap();
     assert_eq!(out.stdout(), vec!["a=1|b=2 one, two"]);
 }
+
+#[test]
+fn fetch_completes_without_eof_and_skips_interim_100() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0; 1024];
+        let _ = socket.read(&mut buf).unwrap();
+        socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        socket.flush().unwrap();
+        thread::sleep(std::time::Duration::from_millis(20));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            .unwrap();
+        socket.flush().unwrap();
+        // Keep the connection open; fetch must finish on Content-Length without waiting for EOF.
+        thread::sleep(std::time::Duration::from_millis(800));
+    });
+    let start = std::time::Instant::now();
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.eval_script(&format!(
+        r#"fetch("http://127.0.0.1:{port}/").then(async res => {{
+            console.log(res.status, await res.text());
+        }});"#
+    ))
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "fetch waited for EOF: {elapsed:?}"
+    );
+    assert_eq!(out.stdout(), vec!["200 hello"]);
+    server.join().unwrap();
+}
+
+#[test]
+fn fetch_chunked_completes_without_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0; 1024];
+        let _ = socket.read(&mut buf).unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+            .unwrap();
+        socket.flush().unwrap();
+        // Keep socket open; fetch must return once 0\r\n\r\n arrives.
+        thread::sleep(std::time::Duration::from_millis(800));
+    });
+    let start = std::time::Instant::now();
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.eval_script(&format!(
+        r#"fetch("http://127.0.0.1:{port}/").then(async res => {{
+            console.log(res.status, await res.text());
+        }});"#
+    ))
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "chunked fetch waited for EOF: {elapsed:?}"
+    );
+    assert_eq!(out.stdout(), vec!["200 hello world"]);
+    server.join().unwrap();
+}
