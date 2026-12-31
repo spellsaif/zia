@@ -279,3 +279,74 @@ fn websocket_tracks_buffered_amount_and_enforces_send_queue_cap() {
     peer.join().expect("peer thread");
     assert_eq!(out.stdout(), vec!["0 1048576 true"]);
 }
+
+#[test]
+fn websocket_server_sends_1001_on_graceful_shutdown() {
+    let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+    let (open_tx, open_rx) = std::sync::mpsc::channel::<()>();
+    let shutdown = ShutdownSignal::new();
+    let shutdown_srv = shutdown.clone();
+    let server_thread = std::thread::spawn(move || {
+        let mut rt = Runtime::with_config(RuntimeConfig {
+            permissions: Permissions::unrestricted(),
+            shutdown: Some(shutdown_srv),
+            ..RuntimeConfig::default()
+        });
+        struct SignalSink {
+            port_tx: std::sync::mpsc::Sender<u16>,
+            open_tx: std::sync::mpsc::Sender<()>,
+        }
+        impl ConsoleSink for SignalSink {
+            fn write_stdout(&mut self, line: &str) {
+                if let Some(p) = line.strip_prefix("PORT:") {
+                    if let Ok(port) = p.trim().parse::<u16>() {
+                        let _ = self.port_tx.send(port);
+                    }
+                } else if line.trim() == "WS_OPEN" {
+                    let _ = self.open_tx.send(());
+                }
+            }
+            fn write_stderr(&mut self, _line: &str) {}
+        }
+        rt.set_console_sink(Box::new(SignalSink { port_tx, open_tx }));
+        install_core(&mut rt);
+        rt.eval_script(
+            r#"
+            const srv = Zia.serve({ hostname: "127.0.0.1", port: 0 }, (req) => {
+                if (req.headers.get("upgrade") === "websocket") {
+                    const { socket, response } = Zia.upgradeWebSocket(req);
+                    socket.onopen = () => console.log("WS_OPEN");
+                    return response;
+                }
+                return new Response("ok");
+            });
+            console.log("PORT:" + srv.port);
+            "#,
+        )
+        .expect("WS server should run");
+    });
+
+    let port = port_rx.recv_timeout(Duration::from_secs(3)).expect("port");
+    let shutdown_trigger = std::thread::spawn(move || {
+        open_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("WS_OPEN");
+        std::thread::sleep(Duration::from_millis(30));
+        shutdown.request();
+    });
+
+    let (mut client_rt, out) = new_runtime(Permissions::unrestricted());
+    client_rt
+        .eval_script(&format!(
+            r#"
+            const ws = new WebSocket("ws://127.0.0.1:{port}/drain");
+            ws.onopen = () => console.log("open");
+            ws.onclose = (ev) => console.log("close:" + ev.code + ":" + ev.wasClean);
+            "#
+        ))
+        .expect("WS drain client should finish");
+
+    shutdown_trigger.join().expect("trigger thread");
+    server_thread.join().expect("server thread");
+    assert_eq!(out.stdout(), vec!["open", "close:1001:true"]);
+}

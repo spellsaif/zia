@@ -3,6 +3,7 @@
 //! No Tokio runtime or background threads are used; `tokio::io::{AsyncRead, AsyncWrite}`
 //! is bridged strictly as trait definitions over `futures_io::{AsyncRead, AsyncWrite}`.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -113,12 +114,50 @@ where
         return;
     };
 
-    while let Some(next) = conn.accept().await {
-        let Ok((request, respond)) = next else {
-            return;
+    let mut graceful_sent = false;
+    loop {
+        if graceful_sent || queue.is_draining() {
+            if !graceful_sent {
+                conn.graceful_shutdown();
+                graceful_sent = true;
+            }
+            let Some(next) = conn.accept().await else {
+                return;
+            };
+            let Ok((request, respond)) = next else {
+                return;
+            };
+            let q = Rc::clone(&queue);
+            compio::runtime::spawn(handle_h2_stream(request, respond, server_id, q)).detach();
+            continue;
+        }
+
+        let next = {
+            let mut accept_fut = std::pin::pin!(conn.accept());
+            let mut drain_fut = std::pin::pin!(queue.wait_for_draining());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = accept_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Some(res));
+                }
+                if drain_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await
         };
-        let q = Rc::clone(&queue);
-        compio::runtime::spawn(handle_h2_stream(request, respond, server_id, q)).detach();
+
+        match next {
+            None => {
+                conn.graceful_shutdown();
+                graceful_sent = true;
+            }
+            Some(Some(Ok((request, respond)))) => {
+                let q = Rc::clone(&queue);
+                compio::runtime::spawn(handle_h2_stream(request, respond, server_id, q)).detach();
+            }
+            Some(Some(Err(_))) | Some(None) => return,
+        }
     }
 }
 
