@@ -77,7 +77,7 @@ pub fn install_core(rt: &mut Runtime) {
     eval_snap!(rt, "form_data");
     rt.define_global("__ziaUrlParse", 2, zia_url_parse);
     rt.define_global("__ziaUtf8Encode", 1, zia_utf8_encode);
-    rt.define_global("__ziaUtf8Decode", 2, zia_utf8_decode);
+    rt.define_global("__ziaUtf8Decode", 3, zia_utf8_decode);
     rt.define_global("__ziaHttpRequestHeaders", 1, zia_http_request_headers);
     eval_snap!(rt, "web_http");
 
@@ -403,28 +403,45 @@ fn zia_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 
 fn zia_utf8_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let text = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
-    ctx.make_uint8array_fast(text.as_bytes())
+    ctx.make_uint8array_fast(zia_core::engine_to_scalar_string(&text).as_bytes())
+}
+
+fn decode_utf8(bytes: &[u8], fatal: bool, strip_bom: bool) -> Result<Value, std::str::Utf8Error> {
+    let bytes = if strip_bom {
+        bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)
+    } else {
+        bytes
+    };
+    let text = if fatal {
+        std::borrow::Cow::Borrowed(std::str::from_utf8(bytes)?)
+    } else {
+        String::from_utf8_lossy(bytes)
+    };
+    // Match the engine's scalar-string boundary for reserved plane-16 values.
+    if text.as_bytes().contains(&0xf4) {
+        Ok(Value::Str(
+            zia_core::scalar_to_engine_string(text.into_owned()).into(),
+        ))
+    } else {
+        Ok(Value::Str(text.as_ref().into()))
+    }
 }
 
 fn zia_utf8_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let Some(raw) = args.first() else {
         return Ok(Value::Str("".into()));
     };
-    let bytes = if let Some(b) = ctx.uint8array_bytes(raw) {
-        b.into_owned()
-    } else if let Some(b) = ctx.typed_array_bytes(raw) {
-        b
+    let fatal = matches!(args.get(1), Some(Value::Bool(true)));
+    let strip_bom = matches!(args.get(2), Some(Value::Bool(true)));
+    // No host state mutation or JS execution while borrowing the view.
+    let decoded = if let Some(bytes) = ctx.uint8array_bytes(raw) {
+        decode_utf8(&bytes, fatal, strip_bom)
+    } else if let Some(bytes) = ctx.typed_array_bytes(raw) {
+        decode_utf8(&bytes, fatal, strip_bom)
     } else {
         return Err(ctx.make_error("TypeError", "TextDecoder.decode requires a TypedArray"));
     };
-    let decoded = if matches!(args.get(1), Some(Value::Bool(true))) {
-        std::str::from_utf8(&bytes)
-            .map_err(|_| ctx.make_error("TypeError", "Invalid UTF-8 sequence"))?
-            .to_owned()
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    Ok(Value::Str(decoded.into()))
+    decoded.map_err(|_| ctx.make_error("TypeError", "Invalid UTF-8 sequence"))
 }
 
 fn check_net_perm(ctx: &mut Ctx, host: &str, port: u16) -> Result<(), Value> {
