@@ -401,3 +401,68 @@ fn head_sends_headers_without_response_bytes() {
     assert!(response.to_ascii_lowercase().contains("content-length: 5"));
     assert!(response.ends_with("\r\n\r\n"));
 }
+
+#[test]
+fn zia_serve_decodes_chunked_requests_and_enforces_framing_limits() {
+    let (mut rt, rx) = runtime_with_ready_channel();
+    let client = thread::spawn(move || {
+        let port = rx.recv().unwrap();
+
+        // 1. Multi-write chunked POST followed by keep-alive GET on the same socket.
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello")
+            .unwrap();
+        s.flush().unwrap();
+        thread::sleep(std::time::Duration::from_millis(15));
+        s.write_all(b"\r\n6\r\n world\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        s.flush().unwrap();
+        let mut ok_resp = String::new();
+        s.read_to_string(&mut ok_resp).unwrap();
+
+        // 2. Conflicting Content-Length + Transfer-Encoding -> 400.
+        let bad_resp = send_http(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        );
+
+        // 3. Oversized chunked request -> 413.
+        let huge = format!(
+            "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            zia_core::http::MAX_BODY_BYTES + 1
+        );
+        let too_large = send_http(port, huge.as_bytes());
+
+        // 4. Close server cleanly.
+        let _ = send_http(
+            port,
+            b"GET /quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+
+        (ok_resp, bad_resp, too_large)
+    });
+
+    rt.eval_script(
+        r#"
+        const server = Zia.serve({ hostname: "127.0.0.1", port: 0 }, async (req) => {
+            const url = new URL(req.url);
+            if (url.pathname === "/echo") {
+                return new Response("ECHO:" + await req.text());
+            }
+            if (url.pathname === "/quit") {
+                setTimeout(() => server.close(), 5);
+                return new Response("bye");
+            }
+            return new Response("NEXT:" + url.pathname);
+        });
+        console.log("PORT:" + server.port);
+        "#,
+    )
+    .expect("server script should succeed");
+
+    let (ok_resp, bad_resp, too_large) = client.join().unwrap();
+    assert!(ok_resp.contains("ECHO:hello world"), "got: {ok_resp:?}");
+    assert!(ok_resp.contains("NEXT:/next"), "got: {ok_resp:?}");
+    assert!(bad_resp.starts_with("HTTP/1.1 400"), "got: {bad_resp:?}");
+    assert!(too_large.starts_with("HTTP/1.1 413"), "got: {too_large:?}");
+}
