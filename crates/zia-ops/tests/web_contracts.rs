@@ -64,7 +64,6 @@ fn utf8_streaming_split_sequence() {
 }
 
 #[test]
-#[ignore = "known documented gap: run explicitly to measure EventTarget"]
 fn event_target_dispatch() {
     contract(
         r#"

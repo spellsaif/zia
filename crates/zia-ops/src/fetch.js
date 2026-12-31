@@ -1,6 +1,8 @@
 (() => {
   const nativeFetch = globalThis.__ziaFetch;
   const nativeFetchCancel = globalThis.__ziaFetchCancel;
+  const subscribeAbort = globalThis.__ziaSubscribeAbort;
+  delete globalThis.__ziaSubscribeAbort;
   delete globalThis.__ziaFetch;
   delete globalThis.__ziaFetchCancel;
 
@@ -37,18 +39,16 @@
         nativeFetchCancel(fetchId);
         reject(signal.reason);
       };
-      if (signal) {
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
+      const unsubscribe = signal ? subscribeAbort(signal, onAbort) : () => {};
       reqPromise.then(
         (res) => {
-          if (signal) signal.removeEventListener("abort", onAbort);
+          unsubscribe();
           if (settled) return;
           settled = true;
           resolve(res);
         },
         (err) => {
-          if (signal) signal.removeEventListener("abort", onAbort);
+          unsubscribe();
           if (settled) return;
           settled = true;
           reject(err);
