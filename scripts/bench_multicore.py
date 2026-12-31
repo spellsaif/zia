@@ -19,6 +19,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import urllib.request
 
 from bench_keepalive import find_free_port, wait_for_port
 
@@ -89,6 +90,31 @@ def stop_all(procs):
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
 
+def verify_response(port, workload):
+    url = f"http://127.0.0.1:{port}/"
+    headers = {}
+    data = None
+    if workload == "url-headers":
+        url += "?q=zia"
+        headers["User-Agent"] = "zia-bench"
+    if workload == "post-json":
+        data = b'{"ok":true}'
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(request, timeout=5) as response:
+        actual = response.read()
+        if response.status != 200:
+            raise RuntimeError(f"unexpected status: {response.status}")
+        if workload == "plaintext":
+            valid = actual == b"ok"
+        elif workload == "url-headers":
+            valid = json.loads(actual) == {"path": "/", "q": "zia", "agent": "zia-bench"}
+        else:
+            valid = json.loads(actual) == {"ok": True}
+        if not valid:
+            raise RuntimeError(f"unexpected response for {workload}: {actual!r}")
+
+
 def group_rss_kib(procs):
     """Snapshot of summed RSS (shared pages may be counted more than once)."""
     groups = {p.pid for p in procs}
@@ -132,6 +158,7 @@ def benchmark(runtime, workers, workload, a, folder, repeat):
         time.sleep(1)
         if any(p.poll() is not None for p in procs):
             raise RuntimeError("server process exited before benchmark")
+        verify_response(port, workload)
         subprocess.run(wrk_command(port, a, workload, "2s"), stdout=subprocess.DEVNULL, check=True)
         rss_before = group_rss_kib(procs)
         command = wrk_command(port, a, workload, a.duration)
