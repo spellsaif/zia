@@ -187,6 +187,7 @@ pub enum HttpReply {
     Buffered(HttpResponse),
     /// Incremental chunked response driven by a JS `ReadableStream`.
     Stream {
+        request_id: HttpRequestId,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
@@ -198,6 +199,37 @@ pub enum HttpReply {
         accept_key: String,
         sender: Rc<WsSender>,
     },
+}
+
+/// RAII guard that removes a stream from `EventLoopState::active_streams` and aborts it on exit.
+pub struct ActiveStreamGuard {
+    queue: Rc<CompletionQueue>,
+    request_id: HttpRequestId,
+    body: Rc<HttpStreamBody>,
+}
+
+impl ActiveStreamGuard {
+    pub fn new(
+        queue: Rc<CompletionQueue>,
+        request_id: HttpRequestId,
+        body: Rc<HttpStreamBody>,
+    ) -> Self {
+        Self {
+            queue,
+            request_id,
+            body,
+        }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.body.abort();
+        self.queue
+            .push_stream_event(CompletionEvent::ReleaseHttpStream {
+                request_id: self.request_id,
+            });
+    }
 }
 
 /// Single-threaded oneshot slot carrying an [`HttpReply`] back to a `compio` connection task.
@@ -365,6 +397,9 @@ pub enum CompletionEvent {
     WsEvent {
         ws_id: WsId,
         event: WsEvent,
+    },
+    ReleaseHttpStream {
+        request_id: HttpRequestId,
     },
     ShutdownRequested,
     DrainComplete,
@@ -647,6 +682,10 @@ impl EventLoopState {
         self.ws_senders.remove(&id);
     }
 
+    pub fn remove_active_stream(&mut self, id: HttpRequestId) {
+        self.active_streams.remove(&id);
+    }
+
     pub fn reinsert_timer(&mut self, id: TimerId, entry: TimerEntry) {
         self.timers.insert(id, entry);
     }
@@ -752,11 +791,14 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsH
                 }
             }
             HttpReply::Stream {
+                request_id,
                 status,
                 status_text,
                 headers,
                 body,
             } => {
+                let _stream_guard =
+                    ActiveStreamGuard::new(Rc::clone(&queue), request_id, Rc::clone(&body));
                 let keep_alive = keep_alive && !queue.is_draining();
                 if head_request
                     || crate::http::no_content(status)
@@ -1556,6 +1598,7 @@ pub fn reply_http_stream_start(
     let body = Rc::new(HttpStreamBody::default());
     state.active_streams.insert(request_id, Rc::clone(&body));
     slot.send_reply(HttpReply::Stream {
+        request_id,
         status,
         status_text,
         headers,
@@ -1837,6 +1880,15 @@ pub fn ws_close(ctx: &mut Ctx, ws_id: WsId, code: u16, reason: String) -> bool {
         .is_some_and(|sender| sender.send(WsOutMsg::Close { code, reason }))
 }
 
+/// Returns queued unsent application payload bytes for an open WebSocket connection.
+pub fn ws_buffered_amount(ctx: &mut Ctx, ws_id: WsId) -> usize {
+    ctx.op_state()
+        .get::<EventLoopState>()
+        .and_then(|s| s.ws_senders.get(&ws_id))
+        .map(|sender| sender.buffered_amount())
+        .unwrap_or(0)
+}
+
 /// Converts a `Send`-safe [`HostValue`] into a JS [`Value`] on the isolate thread.
 pub fn host_value_to_js(ctx: &mut Ctx, value: HostValue) -> Result<Value, Value> {
     match value {
@@ -1909,5 +1961,19 @@ mod stream_capacity_tests {
         assert_eq!(active.get(), 2);
         drop(g2);
         assert_eq!(active.get(), 1);
+    }
+
+    #[test]
+    fn active_stream_guard_aborts_and_emits_release_event() {
+        let queue = Rc::new(CompletionQueue::default());
+        let body = Rc::new(HttpStreamBody::default());
+        assert!(body.push_chunk(vec![1, 2, 3]));
+        let guard = ActiveStreamGuard::new(Rc::clone(&queue), 42, Rc::clone(&body));
+        drop(guard);
+        assert!(body.is_cancelled());
+        match queue.pop() {
+            Some(CompletionEvent::ReleaseHttpStream { request_id }) => assert_eq!(request_id, 42),
+            _ => panic!("expected ReleaseHttpStream event"),
+        }
     }
 }

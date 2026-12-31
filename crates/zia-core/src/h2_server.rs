@@ -192,11 +192,19 @@ async fn handle_h2_stream(
     match reply.wait_reply().await {
         HttpReply::Buffered(response) => send_h2_response(&mut respond, response, head).await,
         HttpReply::Stream {
+            request_id,
             status,
             headers,
             body,
             ..
-        } => send_h2_stream_response(&mut respond, status, headers, body, head).await,
+        } => {
+            let _stream_guard = crate::event_loop::ActiveStreamGuard::new(
+                Rc::clone(&queue),
+                request_id,
+                Rc::clone(&body),
+            );
+            send_h2_stream_response(&mut respond, status, headers, body, head).await;
+        }
         HttpReply::WsUpgrade { .. } => {
             send_h2_response(
                 &mut respond,

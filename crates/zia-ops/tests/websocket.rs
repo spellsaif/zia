@@ -224,3 +224,58 @@ fn websocket_handles_ping_pong_and_rejects_oversized_frame() {
         "expected oversized frame rejection, got: {lines:?}"
     );
 }
+
+#[test]
+fn websocket_tracks_buffered_amount_and_enforces_send_queue_cap() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut req = [0u8; 1024];
+        let n = stream.read(&mut req).expect("read upgrade");
+        let req_str = String::from_utf8_lossy(&req[..n]);
+        let key = req_str
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("sec-websocket-key");
+        let accept = zia_core::ws::compute_accept_key(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        // Wait briefly while the client checks synchronous bufferedAmount & overflow.
+        std::thread::sleep(Duration::from_millis(100));
+    });
+
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.eval_script(&format!(
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{port}/cap");
+        ws.onopen = () => {{
+            const before = ws.bufferedAmount;
+            const big = new Uint8Array(1024 * 1024);
+            ws.send(big);
+            const queued = ws.bufferedAmount;
+            let threw = false;
+            try {{
+                ws.send("one-byte-too-many");
+            }} catch (e) {{
+                threw = e instanceof RangeError;
+            }}
+            console.log(before, queued, threw);
+            ws.close(1000, "done");
+        }};
+        "#
+    ))
+    .expect("WS cap test should run");
+
+    peer.join().expect("peer thread");
+    assert_eq!(out.stdout(), vec!["0 1048576 true"]);
+}
