@@ -166,7 +166,7 @@ async fn handle_h2_stream(
                 headers: vec![("content-type".to_string(), "text/plain".to_string())],
                 body: b"request body exceeds maximum allowed size".to_vec(),
             };
-            send_h2_response(&mut respond, too_large, head);
+            send_h2_response(&mut respond, too_large, head).await;
             return;
         }
         let len = chunk.len();
@@ -190,19 +190,48 @@ async fn handle_h2_stream(
     });
 
     match reply.wait_reply().await {
-        HttpReply::Buffered(response) => send_h2_response(&mut respond, response, head),
+        HttpReply::Buffered(response) => send_h2_response(&mut respond, response, head).await,
         HttpReply::Stream {
             status,
             headers,
             body,
             ..
         } => send_h2_stream_response(&mut respond, status, headers, body, head).await,
-        HttpReply::WsUpgrade { .. } => send_h2_response(
-            &mut respond,
-            HttpResponse::bad_request("WebSocket upgrade requires HTTP/1.1".to_string()),
-            head,
-        ),
+        HttpReply::WsUpgrade { .. } => {
+            send_h2_response(
+                &mut respond,
+                HttpResponse::bad_request("WebSocket upgrade requires HTTP/1.1".to_string()),
+                head,
+            )
+            .await
+        }
     }
+}
+
+async fn send_h2_bytes(
+    send_stream: &mut h2::SendStream<Bytes>,
+    mut bytes: Bytes,
+    end_stream: bool,
+) -> bool {
+    if bytes.is_empty() {
+        return !end_stream || send_stream.send_data(Bytes::new(), true).is_ok();
+    }
+    while !bytes.is_empty() {
+        send_stream.reserve_capacity(bytes.len());
+        let capacity = std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await;
+        let Some(Ok(available)) = capacity else {
+            return false;
+        };
+        if available == 0 {
+            continue;
+        }
+        let part = bytes.split_to(available.min(bytes.len()));
+        let is_last = end_stream && bytes.is_empty();
+        if send_stream.send_data(part, is_last).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 async fn send_h2_stream_response(
@@ -244,22 +273,9 @@ async fn send_h2_stream_response(
                 if chunk.is_empty() {
                     continue;
                 }
-                let mut bytes = Bytes::from(chunk);
-                while !bytes.is_empty() {
-                    send_stream.reserve_capacity(bytes.len());
-                    let capacity = std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await;
-                    let Some(Ok(available)) = capacity else {
-                        body.abort();
-                        return;
-                    };
-                    if available == 0 {
-                        continue;
-                    }
-                    let part = bytes.split_to(available.min(bytes.len()));
-                    if send_stream.send_data(part, false).is_err() {
-                        body.abort();
-                        return;
-                    }
+                if !send_h2_bytes(&mut send_stream, Bytes::from(chunk), false).await {
+                    body.abort();
+                    return;
                 }
             }
             StreamChunk::Close => {
@@ -274,7 +290,7 @@ async fn send_h2_stream_response(
     }
 }
 
-fn send_h2_response(
+async fn send_h2_response(
     respond: &mut h2::server::SendResponse<Bytes>,
     response: HttpResponse,
     head: bool,
@@ -312,7 +328,7 @@ fn send_h2_response(
     };
 
     if !end_stream {
-        let _ = send_stream.send_data(Bytes::from(response.body), true);
+        let _ = send_h2_bytes(&mut send_stream, Bytes::from(response.body), true).await;
     }
 }
 

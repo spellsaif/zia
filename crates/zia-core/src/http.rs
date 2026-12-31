@@ -406,9 +406,30 @@ pub fn parse_http_response(buf: &[u8]) -> Result<HttpResponse, String> {
     parse_response(buf, false)
 }
 
-pub(crate) fn parse_response(buf: &[u8], head_request: bool) -> Result<HttpResponse, String> {
-    let header_end =
-        find_header_end(buf).ok_or_else(|| "incomplete HTTP response headers".to_string())?;
+pub(crate) fn has_complete_headers(buf: &[u8]) -> bool {
+    find_header_end(buf).is_some()
+}
+
+pub(crate) fn request_url(base_url: &str, target: &str) -> String {
+    if target == "*" {
+        format!("{base_url}/")
+    } else if target.starts_with("http://") || target.starts_with("https://") {
+        target.to_string()
+    } else {
+        format!("{base_url}{target}")
+    }
+}
+
+pub(crate) struct ParsedResponseHead {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub content_length: Option<usize>,
+    pub is_chunked: bool,
+    pub header_bytes: usize,
+}
+
+fn parse_response_head(buf: &[u8], header_end: usize) -> Result<ParsedResponseHead, String> {
     if header_end > MAX_HEADER_BYTES {
         return Err("response headers exceed maximum allowed size".to_string());
     }
@@ -456,14 +477,132 @@ pub(crate) fn parse_response(buf: &[u8], head_request: bool) -> Result<HttpRespo
         return Err("ambiguous response framing".into());
     }
 
-    let raw_body = &buf[header_end + 4..];
-    let body = if head_request || no_content(status) {
+    Ok(ParsedResponseHead {
+        status,
+        status_text,
+        headers,
+        content_length,
+        is_chunked,
+        header_bytes: header_end + 4,
+    })
+}
+
+pub(crate) enum HeadPoll {
+    NeedMore,
+    Interim(usize),
+    Final(ParsedResponseHead),
+}
+
+pub(crate) fn poll_response_head(buf: &[u8], eof: bool) -> Result<HeadPoll, String> {
+    let Some(header_end) = find_header_end(buf) else {
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err("response headers exceed maximum allowed size".to_string());
+        }
+        if eof {
+            return Err("incomplete HTTP response headers".to_string());
+        }
+        return Ok(HeadPoll::NeedMore);
+    };
+    let head = parse_response_head(buf, header_end)?;
+    if (100..=199).contains(&head.status) && head.status != 101 {
+        return Ok(HeadPoll::Interim(head.header_bytes));
+    }
+    Ok(HeadPoll::Final(head))
+}
+
+#[derive(Default)]
+pub(crate) struct ChunkDecoder {
+    pos: usize,
+    out: Vec<u8>,
+}
+
+impl ChunkDecoder {
+    /// Incrementally decodes chunked transfer coding from `raw`, returning `Ok(Some(body))`
+    /// once the terminating `0` chunk and trailer section complete.
+    pub(crate) fn poll(&mut self, raw: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
+        loop {
+            let rest = &raw[self.pos..];
+            let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+                if rest.len() > MAX_HEADER_BYTES {
+                    return Err("malformed chunked response: chunk size line too large".to_string());
+                }
+                return if eof {
+                    Err("malformed chunked response: missing chunk size terminator".to_string())
+                } else {
+                    Ok(None)
+                };
+            };
+            let size_line = std::str::from_utf8(&rest[..crlf])
+                .map_err(|_| "malformed chunked response: invalid UTF-8 chunk size".to_string())?;
+            let hex = size_line.split(';').next().unwrap_or("").trim();
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid chunk size".into());
+            }
+            let chunk_len = usize::from_str_radix(hex, 16)
+                .map_err(|_| format!("malformed chunked response: invalid chunk size '{hex}'"))?;
+
+            let data_start = self.pos + crlf + 2;
+            if chunk_len == 0 {
+                let trailers = &raw[data_start..];
+                if !trailers.starts_with(b"\r\n") {
+                    let Some(end) = find_header_end(trailers) else {
+                        if trailers.len() > MAX_HEADER_BYTES {
+                            return Err("trailer section too large".into());
+                        }
+                        return if eof {
+                            Err("incomplete chunk trailers".into())
+                        } else {
+                            Ok(None)
+                        };
+                    };
+                    if end > MAX_HEADER_BYTES {
+                        return Err("trailer section too large".into());
+                    }
+                    let lines =
+                        std::str::from_utf8(&trailers[..end]).map_err(|_| "invalid trailers")?;
+                    for line in lines.split("\r\n") {
+                        field(line)?;
+                    }
+                }
+                return Ok(Some(std::mem::take(&mut self.out)));
+            }
+            if self.out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
+                return Err("chunked response body exceeds maximum allowed size".to_string());
+            }
+            let end = data_start
+                .checked_add(chunk_len)
+                .ok_or_else(|| "chunked response length overflow".to_string())?;
+            let after_chunk = end
+                .checked_add(2)
+                .ok_or_else(|| "chunked response length overflow".to_string())?;
+            if raw.len() < after_chunk {
+                return if eof {
+                    Err("malformed chunked response: truncated chunk data".to_string())
+                } else {
+                    Ok(None)
+                };
+            }
+            if &raw[end..after_chunk] != b"\r\n" {
+                return Err("malformed chunked response: truncated chunk data".to_string());
+            }
+            self.out.extend_from_slice(&raw[data_start..end]);
+            self.pos = after_chunk;
+        }
+    }
+}
+
+pub(crate) fn parse_response(buf: &[u8], head_request: bool) -> Result<HttpResponse, String> {
+    let header_end =
+        find_header_end(buf).ok_or_else(|| "incomplete HTTP response headers".to_string())?;
+    let head = parse_response_head(buf, header_end)?;
+    let raw_body = &buf[head.header_bytes..];
+    let body = if head_request || no_content(head.status) {
         Vec::new()
-    } else if content_length.is_some_and(|len| len > MAX_BODY_BYTES) {
+    } else if head.content_length.is_some_and(|len| len > MAX_BODY_BYTES) {
         return Err("response body exceeds maximum allowed size".into());
-    } else if is_chunked {
+    } else if head.is_chunked {
         decode_chunked_body(raw_body)?
-    } else if let Some(len) = content_length {
+    } else if let Some(len) = head.content_length {
         if raw_body.len() < len {
             return Err("truncated HTTP response body".to_string());
         }
@@ -476,61 +615,18 @@ pub(crate) fn parse_response(buf: &[u8], head_request: bool) -> Result<HttpRespo
     };
 
     Ok(HttpResponse {
-        status,
-        status_text,
-        headers,
+        status: head.status,
+        status_text: head.status_text,
+        headers: head.headers,
         body,
     })
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-
-    loop {
-        let rest = &raw[pos..];
-        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
-            return Err("malformed chunked response: missing chunk size terminator".to_string());
-        };
-        let size_line = std::str::from_utf8(&rest[..crlf])
-            .map_err(|_| "malformed chunked response: invalid UTF-8 chunk size".to_string())?;
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid chunk size".into());
-        }
-        let chunk_len = usize::from_str_radix(hex, 16)
-            .map_err(|_| format!("malformed chunked response: invalid chunk size '{hex}'"))?;
-
-        pos += crlf + 2;
-        if chunk_len == 0 {
-            let trailers = &raw[pos..];
-            if !trailers.starts_with(b"\r\n") {
-                let end = find_header_end(trailers).ok_or("incomplete chunk trailers")?;
-                if end > MAX_HEADER_BYTES {
-                    return Err("trailer section too large".into());
-                }
-                let lines =
-                    std::str::from_utf8(&trailers[..end]).map_err(|_| "invalid trailers")?;
-                for line in lines.split("\r\n") {
-                    field(line)?;
-                }
-            }
-            break;
-        }
-        if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
-            return Err("chunked response body exceeds maximum allowed size".to_string());
-        }
-        let end = pos
-            .checked_add(chunk_len)
-            .ok_or_else(|| "chunked response length overflow".to_string())?;
-        if raw.len() < end + 2 || &raw[end..end + 2] != b"\r\n" {
-            return Err("malformed chunked response: truncated chunk data".to_string());
-        }
-        out.extend_from_slice(&raw[pos..end]);
-        pos = end + 2;
-    }
-
-    Ok(out)
+    let mut decoder = ChunkDecoder::default();
+    decoder
+        .poll(raw, true)?
+        .ok_or_else(|| "incomplete chunked response".to_string())
 }
 
 #[cfg(test)]
@@ -571,5 +667,54 @@ mod message_contracts {
             assert!(bytes.ends_with(b"\r\n\r\n"));
         }
         assert_eq!(default_reason_phrase(503), "Service Unavailable");
+    }
+
+    #[test]
+    fn request_url_handles_origin_asterisk_and_absolute_targets() {
+        assert_eq!(
+            request_url("http://127.0.0.1:8000", "/hello?a=1"),
+            "http://127.0.0.1:8000/hello?a=1"
+        );
+        assert_eq!(
+            request_url("http://127.0.0.1:8000", "*"),
+            "http://127.0.0.1:8000/"
+        );
+        assert_eq!(
+            request_url("http://127.0.0.1:8000", "http://example.com/proxy"),
+            "http://example.com/proxy"
+        );
+    }
+
+    #[test]
+    fn incremental_response_head_and_chunks() {
+        let stream =
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let interim = match poll_response_head(stream, false).unwrap() {
+            HeadPoll::Interim(consumed) => consumed,
+            _ => panic!("expected interim 100 Continue"),
+        };
+        let head = match poll_response_head(&stream[interim..], false).unwrap() {
+            HeadPoll::Final(h) => h,
+            _ => panic!("expected final 200 OK"),
+        };
+        assert_eq!(head.status, 200);
+        assert!(head.is_chunked);
+
+        let mut decoder = ChunkDecoder::default();
+        assert_eq!(decoder.poll(b"3\r\nfoo\r\n", false).unwrap(), None);
+        assert_eq!(
+            decoder
+                .poll(b"3\r\nfoo\r\n2\r\nbar\r\n", false)
+                .unwrap_err(),
+            "malformed chunked response: truncated chunk data"
+        );
+        let mut decoder = ChunkDecoder::default();
+        assert_eq!(decoder.poll(b"3\r\nfoo\r\n", false).unwrap(), None);
+        assert_eq!(
+            decoder
+                .poll(b"3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n", false)
+                .unwrap(),
+            Some(b"foobar".to_vec())
+        );
     }
 }

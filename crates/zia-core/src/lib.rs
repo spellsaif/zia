@@ -973,7 +973,7 @@ impl Runtime {
                     return Ok(());
                 };
 
-                let full_url = format!("{base_url}{}", request.target);
+                let full_url = crate::http::request_url(&base_url, &request.target);
                 let body_val = if request.body.is_empty() {
                     Value::Null
                 } else {
