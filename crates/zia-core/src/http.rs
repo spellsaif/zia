@@ -640,6 +640,141 @@ impl ChunkDecoder {
     }
 }
 
+/// Incremental outcome returned by [`StreamChunkDecoder::poll`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamChunkResult {
+    /// Decoded body bytes available immediately (drained from `raw`).
+    Data(Vec<u8>),
+    /// More raw bytes must be read from the socket before making progress.
+    NeedMore,
+    /// Terminating `0` chunk and trailer section completed cleanly.
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamChunkState {
+    SizeLine,
+    Data(usize),
+    DataCrlf,
+    Trailers,
+    Done,
+}
+
+/// Streaming RFC 9112 chunked transfer decoder that drains consumed bytes from `raw`
+/// so memory stays bounded by a single chunk rather than the full response size.
+#[derive(Debug, Clone)]
+pub struct StreamChunkDecoder {
+    state: StreamChunkState,
+}
+
+impl Default for StreamChunkDecoder {
+    fn default() -> Self {
+        Self {
+            state: StreamChunkState::SizeLine,
+        }
+    }
+}
+
+impl StreamChunkDecoder {
+    pub fn poll(&mut self, raw: &mut Vec<u8>, eof: bool) -> Result<StreamChunkResult, String> {
+        loop {
+            match self.state {
+                StreamChunkState::SizeLine => {
+                    let Some(crlf) = raw.windows(2).position(|w| w == b"\r\n") else {
+                        if raw.len() > MAX_HEADER_BYTES {
+                            return Err(
+                                "malformed chunked response: chunk size line too large".to_string()
+                            );
+                        }
+                        return if eof {
+                            Err("malformed chunked response: missing chunk size terminator"
+                                .to_string())
+                        } else {
+                            Ok(StreamChunkResult::NeedMore)
+                        };
+                    };
+                    let size_line = std::str::from_utf8(&raw[..crlf]).map_err(|_| {
+                        "malformed chunked response: invalid UTF-8 chunk size".to_string()
+                    })?;
+                    let hex = size_line.split(';').next().unwrap_or("").trim();
+                    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("invalid chunk size".into());
+                    }
+                    let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| {
+                        format!("malformed chunked response: invalid chunk size '{hex}'")
+                    })?;
+                    raw.drain(..crlf + 2);
+                    self.state = if chunk_len == 0 {
+                        StreamChunkState::Trailers
+                    } else {
+                        StreamChunkState::Data(chunk_len)
+                    };
+                }
+                StreamChunkState::Data(remaining) => {
+                    if raw.is_empty() {
+                        return if eof {
+                            Err("malformed chunked response: truncated chunk data".to_string())
+                        } else {
+                            Ok(StreamChunkResult::NeedMore)
+                        };
+                    }
+                    let take = remaining.min(raw.len());
+                    let chunk: Vec<u8> = raw.drain(..take).collect();
+                    let left = remaining - take;
+                    if left == 0 {
+                        self.state = StreamChunkState::DataCrlf;
+                    } else {
+                        self.state = StreamChunkState::Data(left);
+                    }
+                    return Ok(StreamChunkResult::Data(chunk));
+                }
+                StreamChunkState::DataCrlf => {
+                    if raw.len() < 2 {
+                        return if eof {
+                            Err("malformed chunked response: truncated chunk data".to_string())
+                        } else {
+                            Ok(StreamChunkResult::NeedMore)
+                        };
+                    }
+                    if &raw[..2] != b"\r\n" {
+                        return Err("malformed chunked response: truncated chunk data".to_string());
+                    }
+                    raw.drain(..2);
+                    self.state = StreamChunkState::SizeLine;
+                }
+                StreamChunkState::Trailers => {
+                    if raw.starts_with(b"\r\n") {
+                        raw.drain(..2);
+                        self.state = StreamChunkState::Done;
+                        return Ok(StreamChunkResult::Done);
+                    }
+                    let Some(end) = find_header_end(raw) else {
+                        if raw.len() > MAX_HEADER_BYTES {
+                            return Err("trailer section too large".into());
+                        }
+                        return if eof {
+                            Err("incomplete chunk trailers".into())
+                        } else {
+                            Ok(StreamChunkResult::NeedMore)
+                        };
+                    };
+                    if end > MAX_HEADER_BYTES {
+                        return Err("trailer section too large".into());
+                    }
+                    let lines = std::str::from_utf8(&raw[..end]).map_err(|_| "invalid trailers")?;
+                    for line in lines.split("\r\n") {
+                        field(line)?;
+                    }
+                    raw.drain(..end + 4);
+                    self.state = StreamChunkState::Done;
+                    return Ok(StreamChunkResult::Done);
+                }
+                StreamChunkState::Done => return Ok(StreamChunkResult::Done),
+            }
+        }
+    }
+}
+
 pub(crate) fn parse_response(buf: &[u8], head_request: bool) -> Result<HttpResponse, String> {
     let header_end =
         find_header_end(buf).ok_or_else(|| "incomplete HTTP response headers".to_string())?;
@@ -809,5 +944,42 @@ mod message_contracts {
         );
         let err = parse_http_request(oversized.as_bytes()).unwrap_err();
         assert!(err.contains("body exceeds maximum allowed size"), "{err}");
+    }
+
+    #[test]
+    fn stream_chunk_decoder_handles_byte_by_byte_and_trailers() {
+        let input = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nx-end: yes\r\n\r\n";
+        let mut decoder = StreamChunkDecoder::default();
+        let mut raw = Vec::new();
+        let mut out = Vec::new();
+        let mut done = false;
+        for &b in input {
+            raw.push(b);
+            loop {
+                match decoder.poll(&mut raw, false).unwrap() {
+                    StreamChunkResult::Data(chunk) => out.extend_from_slice(&chunk),
+                    StreamChunkResult::NeedMore => break,
+                    StreamChunkResult::Done => {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        assert!(done);
+        assert!(raw.is_empty());
+        assert_eq!(out, b"hello world");
+
+        // Truncated chunked body at EOF must error.
+        let mut dec2 = StreamChunkDecoder::default();
+        let mut trunc = b"5\r\nhi".to_vec();
+        assert_eq!(
+            dec2.poll(&mut trunc, true).unwrap(),
+            StreamChunkResult::Data(b"hi".to_vec())
+        );
+        assert!(dec2.poll(&mut trunc, true).is_err());
     }
 }

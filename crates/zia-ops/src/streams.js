@@ -204,6 +204,9 @@
         pending[i].reject(reason);
       }
       if (this._reader !== null) {
+        if (pending.length > 0) {
+          this._reader._closedDeferred.promise.catch(() => {});
+        }
         this._reader._closedDeferred.reject(reason);
       }
     }

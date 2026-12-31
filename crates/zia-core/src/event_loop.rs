@@ -20,7 +20,8 @@ use crate::h2_server::{serve_h2_connection, TokioIo, H2_PREFACE};
 use crate::http::{
     has_complete_headers, parse_http_request, poll_response_head, serialize_http_request,
     serialize_http_response_into, serialize_http_stream_head_into, ChunkDecoder, HeadPoll,
-    HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES,
+    HttpRequest, HttpResponse, ParsedResponseHead, StreamChunkDecoder, StreamChunkResult,
+    MAX_BODY_BYTES, MAX_HEADER_BYTES,
 };
 use crate::promise::{HostValue, PromiseId, PromiseTable};
 use crate::tls;
@@ -355,6 +356,25 @@ pub enum AsyncCommand {
         tls: Option<(TlsConnector, String)>,
         cancel: Rc<FetchCancel>,
     },
+    FetchStream {
+        id: PromiseId,
+        addr: String,
+        method: String,
+        target: String,
+        host_header: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        tls: Option<(TlsConnector, String)>,
+        cancel: Rc<FetchCancel>,
+        fetch_bodies: Rc<RefCell<HashMap<PromiseId, FetchBodyReader>>>,
+        fetch_stream_cancels: Rc<RefCell<HashMap<PromiseId, Rc<FetchCancel>>>>,
+    },
+    FetchReadChunk {
+        fetch_id: PromiseId,
+        promise_id: PromiseId,
+        fetch_bodies: Rc<RefCell<HashMap<PromiseId, FetchBodyReader>>>,
+        fetch_stream_cancels: Rc<RefCell<HashMap<PromiseId, Rc<FetchCancel>>>>,
+    },
     WsConnect {
         ws_id: WsId,
         addr: String,
@@ -363,6 +383,36 @@ pub enum AsyncCommand {
         tls: Option<(TlsConnector, String)>,
         sender: Rc<WsSender>,
     },
+}
+
+enum FetchStreamKind {
+    Tcp(compio::net::TcpStream),
+    Tls(Box<compio::tls::TlsStream<compio::net::TcpStream>>),
+}
+
+impl FetchStreamKind {
+    async fn read(&mut self, buf: Vec<u8>) -> BufResult<usize, Vec<u8>> {
+        match self {
+            Self::Tcp(s) => s.read(buf).await,
+            Self::Tls(s) => s.read(buf).await,
+        }
+    }
+}
+
+enum FetchBodyMode {
+    Chunked(StreamChunkDecoder),
+    ContentLength(usize),
+    Eof,
+}
+
+/// Opaque pull-based reader state for an open streaming `fetch()` response body.
+pub struct FetchBodyReader {
+    stream: FetchStreamKind,
+    raw: Vec<u8>,
+    scratch: Vec<u8>,
+    eof: bool,
+    mode: FetchBodyMode,
+    cancel: Rc<FetchCancel>,
 }
 
 /// Cooperative cancellation handle for an in-flight `fetch()` task on the thread-local loop.
@@ -563,6 +613,8 @@ pub struct EventLoopState {
     ws_senders: HashMap<WsId, Rc<WsSender>>,
     promise_io_bytes: HashMap<PromiseId, usize>,
     fetch_cancels: HashMap<PromiseId, Rc<FetchCancel>>,
+    fetch_bodies: Rc<RefCell<HashMap<PromiseId, FetchBodyReader>>>,
+    fetch_stream_cancels: Rc<RefCell<HashMap<PromiseId, Rc<FetchCancel>>>>,
     tls_client_config: Option<Arc<rustls::ClientConfig>>,
     commands: VecDeque<AsyncCommand>,
 }
@@ -1244,6 +1296,138 @@ pub fn spawn_command(
                 })
                 .detach();
         }
+        AsyncCommand::FetchStream {
+            id,
+            addr,
+            method,
+            target,
+            host_header,
+            headers,
+            body,
+            tls,
+            cancel,
+            fetch_bodies,
+            fetch_stream_cancels,
+        } => {
+            if cancel.aborted.get() {
+                queue.push(CompletionEvent::SettlePromise {
+                    id,
+                    outcome: Err("The operation was aborted.".to_string()),
+                });
+                return;
+            }
+            io_rt
+                .spawn(async move {
+                    use compio::runtime::FutureExt as _;
+                    if cancel.aborted.get() {
+                        queue.push(CompletionEvent::SettlePromise {
+                            id,
+                            outcome: Err("The operation was aborted.".to_string()),
+                        });
+                        return;
+                    }
+                    let token = compio::runtime::CancelToken::new();
+                    *cancel.token.borrow_mut() = Some(token.clone());
+                    let outcome = run_http_fetch_stream(
+                        id,
+                        addr,
+                        &method,
+                        &target,
+                        &host_header,
+                        &headers,
+                        &body,
+                        tls,
+                        Rc::clone(&cancel),
+                        &fetch_bodies,
+                        &fetch_stream_cancels,
+                    )
+                    .with_cancel(token)
+                    .await;
+                    cancel.token.borrow_mut().take();
+                    let outcome = if cancel.aborted.get() {
+                        fetch_bodies.borrow_mut().remove(&id);
+                        fetch_stream_cancels.borrow_mut().remove(&id);
+                        Err("The operation was aborted.".to_string())
+                    } else {
+                        outcome
+                    };
+                    queue.push(CompletionEvent::SettlePromise { id, outcome });
+                })
+                .detach();
+        }
+        AsyncCommand::FetchReadChunk {
+            fetch_id,
+            promise_id,
+            fetch_bodies,
+            fetch_stream_cancels,
+        } => {
+            io_rt
+                .spawn(async move {
+                    use compio::runtime::FutureExt as _;
+                    let Some(mut reader) = fetch_bodies.borrow_mut().remove(&fetch_id) else {
+                        let aborted = fetch_stream_cancels
+                            .borrow_mut()
+                            .remove(&fetch_id)
+                            .is_some_and(|c| c.aborted.get());
+                        let outcome = if aborted {
+                            Err("The operation was aborted.".to_string())
+                        } else {
+                            Ok(HostValue::Null)
+                        };
+                        queue.push(CompletionEvent::SettlePromise {
+                            id: promise_id,
+                            outcome,
+                        });
+                        return;
+                    };
+                    if reader.cancel.aborted.get() {
+                        fetch_stream_cancels.borrow_mut().remove(&fetch_id);
+                        queue.push(CompletionEvent::SettlePromise {
+                            id: promise_id,
+                            outcome: Err("The operation was aborted.".to_string()),
+                        });
+                        return;
+                    }
+                    let token = compio::runtime::CancelToken::new();
+                    *reader.cancel.token.borrow_mut() = Some(token.clone());
+                    let read_res = compio::time::timeout(
+                        FETCH_RESPONSE_TIMEOUT,
+                        read_next_fetch_chunk(&mut reader),
+                    )
+                    .with_cancel(token)
+                    .await;
+                    reader.cancel.token.borrow_mut().take();
+
+                    let outcome = if reader.cancel.aborted.get() {
+                        fetch_stream_cancels.borrow_mut().remove(&fetch_id);
+                        Err("The operation was aborted.".to_string())
+                    } else {
+                        match read_res {
+                            Ok(Ok(Some(bytes))) => {
+                                fetch_bodies.borrow_mut().insert(fetch_id, reader);
+                                Ok(HostValue::Bytes(bytes))
+                            }
+                            Ok(Ok(None)) => {
+                                fetch_stream_cancels.borrow_mut().remove(&fetch_id);
+                                Ok(HostValue::Null)
+                            }
+                            Ok(Err(err)) => {
+                                fetch_stream_cancels.borrow_mut().remove(&fetch_id);
+                                Err(err)
+                            }
+                            Err(_) => {
+                                fetch_stream_cancels.borrow_mut().remove(&fetch_id);
+                                Err("fetch body read timed out".to_string())
+                            }
+                        }
+                    };
+                    queue.push(CompletionEvent::SettlePromise {
+                        id: promise_id,
+                        outcome,
+                    });
+                })
+                .detach();
+        }
         AsyncCommand::WsConnect {
             ws_id,
             addr,
@@ -1636,6 +1820,219 @@ async fn run_http_fetch(
     }
 }
 
+impl FetchStreamKind {
+    async fn write_all(&mut self, buf: Vec<u8>) -> BufResult<(), Vec<u8>> {
+        match self {
+            Self::Tcp(s) => s.write_all(buf).await,
+            Self::Tls(s) => s.write_all(buf).await,
+        }
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush().await,
+            Self::Tls(s) => s.flush().await,
+        }
+    }
+}
+
+async fn exchange_http_head(
+    stream: &mut FetchStreamKind,
+    req_bytes: Vec<u8>,
+) -> Result<(ParsedResponseHead, Vec<u8>, Vec<u8>, bool), String> {
+    let BufResult(write_res, _) = stream.write_all(req_bytes).await;
+    write_res.map_err(|err| format!("fetch write failed: {err}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|err| format!("fetch flush failed: {err}"))?;
+
+    let mut raw = Vec::new();
+    let mut scratch = vec![0u8; 8192];
+    let mut head = None;
+    let mut interim_count = 0usize;
+    let mut eof = false;
+
+    let final_head = loop {
+        loop {
+            match poll_response_head(&raw, eof)? {
+                HeadPoll::NeedMore => break,
+                HeadPoll::Interim(consumed) => {
+                    interim_count += 1;
+                    if interim_count > MAX_INTERIM_RESPONSES {
+                        return Err("too many interim HTTP responses".to_string());
+                    }
+                    raw.drain(..consumed);
+                }
+                HeadPoll::Final(parsed) => {
+                    head = Some(parsed);
+                    break;
+                }
+            }
+        }
+        if let Some(parsed) = head.take() {
+            break parsed;
+        }
+        if eof {
+            return Err("incomplete HTTP response headers".to_string());
+        }
+        scratch.clear();
+        scratch.resize(8192, 0);
+        let BufResult(read_res, buf) = stream.read(scratch).await;
+        scratch = buf;
+        match read_res {
+            Ok(0) => eof = true,
+            Ok(n) => raw.extend_from_slice(&scratch[..n]),
+            Err(err) => return Err(format!("fetch read failed: {err}")),
+        }
+    };
+
+    raw.drain(..final_head.header_bytes);
+    Ok((final_head, raw, scratch, eof))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_http_fetch_stream(
+    id: PromiseId,
+    addr: String,
+    method: &str,
+    target: &str,
+    host_header: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    tls: Option<(TlsConnector, String)>,
+    cancel: Rc<FetchCancel>,
+    fetch_bodies: &RefCell<HashMap<PromiseId, FetchBodyReader>>,
+    fetch_stream_cancels: &RefCell<HashMap<PromiseId, Rc<FetchCancel>>>,
+) -> Result<HostValue, String> {
+    let req_bytes = serialize_http_request(method, target, host_header, headers, body);
+    if req_bytes.is_empty() {
+        return Err("invalid HTTP request fields".into());
+    }
+    let tcp = compio::time::timeout(
+        FETCH_CONNECT_TIMEOUT,
+        compio::net::TcpStream::connect(addr.as_str()),
+    )
+    .await
+    .map_err(|_| format!("fetch connect to {addr} timed out"))?
+    .map_err(|err| format!("fetch connect to {addr} failed: {err}"))?;
+
+    let mut stream = if let Some((connector, domain)) = tls {
+        let tls_stream =
+            compio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(&domain, tcp))
+                .await
+                .map_err(|_| format!("TLS handshake timed out for {domain}"))?
+                .map_err(|err| format!("TLS handshake failed for {domain}: {err}"))?;
+        FetchStreamKind::Tls(Box::new(tls_stream))
+    } else {
+        FetchStreamKind::Tcp(tcp)
+    };
+
+    let (final_head, raw, scratch, eof) = compio::time::timeout(
+        FETCH_RESPONSE_TIMEOUT,
+        exchange_http_head(&mut stream, req_bytes),
+    )
+    .await
+    .map_err(|_| "fetch response timed out".to_string())??;
+
+    let head_request = method == "HEAD";
+    let no_body = head_request
+        || crate::http::no_content(final_head.status)
+        || final_head.content_length == Some(0);
+
+    let body_id = if no_body {
+        HostValue::Null
+    } else {
+        let mode = if final_head.is_chunked {
+            FetchBodyMode::Chunked(StreamChunkDecoder::default())
+        } else if let Some(len) = final_head.content_length {
+            FetchBodyMode::ContentLength(len)
+        } else {
+            FetchBodyMode::Eof
+        };
+        if !cancel.aborted.get() {
+            fetch_stream_cancels
+                .borrow_mut()
+                .insert(id, Rc::clone(&cancel));
+            fetch_bodies.borrow_mut().insert(
+                id,
+                FetchBodyReader {
+                    stream,
+                    raw,
+                    scratch,
+                    eof,
+                    mode,
+                    cancel,
+                },
+            );
+        }
+        HostValue::Num(id as f64)
+    };
+
+    Ok(HostValue::Object(vec![
+        (
+            "status".to_string(),
+            HostValue::Num(final_head.status as f64),
+        ),
+        (
+            "statusText".to_string(),
+            HostValue::Str(final_head.status_text),
+        ),
+        (
+            "headers".to_string(),
+            HostValue::HeaderPairs(final_head.headers),
+        ),
+        ("bodyId".to_string(), body_id),
+    ]))
+}
+
+async fn read_next_fetch_chunk(reader: &mut FetchBodyReader) -> Result<Option<Vec<u8>>, String> {
+    loop {
+        match &mut reader.mode {
+            FetchBodyMode::Chunked(decoder) => match decoder.poll(&mut reader.raw, reader.eof)? {
+                StreamChunkResult::Data(bytes) => return Ok(Some(bytes)),
+                StreamChunkResult::Done => return Ok(None),
+                StreamChunkResult::NeedMore => {}
+            },
+            FetchBodyMode::ContentLength(remaining) => {
+                if *remaining == 0 {
+                    return Ok(None);
+                }
+                if !reader.raw.is_empty() {
+                    let take = (*remaining).min(reader.raw.len());
+                    let chunk: Vec<u8> = reader.raw.drain(..take).collect();
+                    *remaining -= take;
+                    return Ok(Some(chunk));
+                }
+                if reader.eof {
+                    return Err("truncated HTTP response body".to_string());
+                }
+            }
+            FetchBodyMode::Eof => {
+                if !reader.raw.is_empty() {
+                    return Ok(Some(std::mem::take(&mut reader.raw)));
+                }
+                if reader.eof {
+                    return Ok(None);
+                }
+            }
+        }
+        if reader.eof {
+            return Ok(None);
+        }
+        reader.scratch.clear();
+        reader.scratch.resize(8192, 0);
+        let scratch = std::mem::take(&mut reader.scratch);
+        let BufResult(read_res, buf) = reader.stream.read(scratch).await;
+        reader.scratch = buf;
+        match read_res {
+            Ok(0) => reader.eof = true,
+            Ok(n) => reader.raw.extend_from_slice(&reader.scratch[..n]),
+            Err(err) => return Err(format!("fetch read failed: {err}")),
+        }
+    }
+}
+
 /// Schedules a timer on the current runtime's event loop.
 pub fn schedule_timer(
     ctx: &mut Ctx,
@@ -1912,17 +2309,98 @@ pub fn spawn_fetch_http(
     });
 }
 
-/// Cancels an in-flight `fetch()` operation if it has not yet settled.
-pub fn cancel_fetch(ctx: &mut Ctx, id: PromiseId) -> bool {
-    let Some(cancel) = ctx
+/// Queues a streaming outbound HTTP/1.1 (or HTTPS over rustls) fetch on `compio::net`.
+/// Resolves with response head metadata and an optional pull-based `bodyId`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_fetch_stream(
+    ctx: &mut Ctx,
+    id: PromiseId,
+    addr: impl ToString,
+    method: String,
+    target: String,
+    host_header: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    tls_domain: Option<String>,
+) {
+    let bytes = body.len();
+    if let Some(gov) = ctx.op_state().get_mut::<crate::memory::MemoryGovernor>() {
+        gov.track_io_alloc(bytes);
+    }
+    let state = ctx
         .op_state()
         .get_mut::<EventLoopState>()
-        .and_then(|s| s.take_fetch_cancel(id))
-    else {
+        .expect("EventLoopState must be installed in Runtime");
+    state.track_promise_io_bytes(id, bytes);
+    let tls = tls_domain.map(|domain| {
+        let connector = tls::connector_from_config(state.tls_client_config());
+        (connector, domain)
+    });
+    let cancel = Rc::new(FetchCancel::default());
+    state.fetch_cancels.insert(id, Rc::clone(&cancel));
+    let fetch_bodies = Rc::clone(&state.fetch_bodies);
+    let fetch_stream_cancels = Rc::clone(&state.fetch_stream_cancels);
+    state.queue_command(AsyncCommand::FetchStream {
+        id,
+        addr: addr.to_string(),
+        method,
+        target,
+        host_header,
+        headers,
+        body,
+        tls,
+        cancel,
+        fetch_bodies,
+        fetch_stream_cancels,
+    });
+}
+
+/// Queues a single pull-based read for the next chunk of an open streaming `fetch()` body.
+pub fn fetch_read_chunk(ctx: &mut Ctx, fetch_id: PromiseId, promise_id: PromiseId) {
+    let state = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .expect("EventLoopState must be installed in Runtime");
+    let fetch_bodies = Rc::clone(&state.fetch_bodies);
+    let fetch_stream_cancels = Rc::clone(&state.fetch_stream_cancels);
+    state.queue_command(AsyncCommand::FetchReadChunk {
+        fetch_id,
+        promise_id,
+        fetch_bodies,
+        fetch_stream_cancels,
+    });
+}
+
+/// Closes an open streaming `fetch()` body immediately, dropping its socket.
+pub fn close_fetch_body(ctx: &mut Ctx, fetch_id: PromiseId) -> bool {
+    let Some(state) = ctx.op_state().get::<EventLoopState>() else {
         return false;
     };
-    cancel.cancel();
-    true
+    let removed_body = state.fetch_bodies.borrow_mut().remove(&fetch_id);
+    let removed_cancel = state.fetch_stream_cancels.borrow_mut().remove(&fetch_id);
+    if let Some(cancel) = removed_cancel {
+        cancel.cancel();
+        return true;
+    }
+    removed_body.is_some()
+}
+
+/// Cancels an in-flight `fetch()` header request or open streaming body.
+pub fn cancel_fetch(ctx: &mut Ctx, id: PromiseId) -> bool {
+    let Some(state) = ctx.op_state().get_mut::<EventLoopState>() else {
+        return false;
+    };
+    let mut cancelled = false;
+    if let Some(cancel) = state.take_fetch_cancel(id) {
+        cancel.cancel();
+        cancelled = true;
+    }
+    state.fetch_bodies.borrow_mut().remove(&id);
+    if let Some(cancel) = state.fetch_stream_cancels.borrow_mut().remove(&id) {
+        cancel.cancel();
+        cancelled = true;
+    }
+    cancelled
 }
 
 /// Upgrades a pending HTTP/1.1 request to an RFC 6455 WebSocket connection.
