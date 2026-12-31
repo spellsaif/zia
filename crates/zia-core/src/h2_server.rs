@@ -12,7 +12,10 @@ use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
 use http::{Response, StatusCode};
 
-use crate::event_loop::{CompletionEvent, CompletionQueue, HttpReplySlot, ServerId};
+use crate::event_loop::{
+    CompletionEvent, CompletionQueue, HttpReply, HttpReplySlot, HttpStreamBody, ServerId,
+    StreamChunk,
+};
 use crate::http::{HttpRequest, HttpResponse, MAX_BODY_BYTES};
 
 /// RFC 9113 HTTP/2 client connection preface.
@@ -185,8 +188,65 @@ async fn handle_h2_stream(
         reply: Rc::clone(&reply),
     });
 
-    let response = reply.wait().await;
-    send_h2_response(&mut respond, response);
+    match reply.wait_reply().await {
+        HttpReply::Buffered(response) => send_h2_response(&mut respond, response),
+        HttpReply::Stream {
+            status,
+            headers,
+            body,
+            ..
+        } => send_h2_stream_response(&mut respond, status, headers, body).await,
+    }
+}
+
+async fn send_h2_stream_response(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    status_code: u16,
+    headers: Vec<(String, String)>,
+    body: Rc<HttpStreamBody>,
+) {
+    let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = Response::builder().status(status);
+    for (k, v) in &headers {
+        if is_forbidden_h2_header(k) || k.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            builder = builder.header(name, val);
+        }
+    }
+    let Ok(h2_resp) = builder.body(()) else {
+        body.abort();
+        return;
+    };
+    let Ok(mut send_stream) = respond.send_response(h2_resp, false) else {
+        body.abort();
+        return;
+    };
+    loop {
+        match body.next_chunk().await {
+            StreamChunk::Data(chunk) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                if send_stream.send_data(Bytes::from(chunk), false).is_err() {
+                    body.abort();
+                    return;
+                }
+            }
+            StreamChunk::Close => {
+                let _ = send_stream.send_data(Bytes::new(), true);
+                return;
+            }
+            StreamChunk::Abort => {
+                send_stream.send_reset(h2::Reason::CANCEL);
+                return;
+            }
+        }
+    }
 }
 
 fn send_h2_response(respond: &mut h2::server::SendResponse<Bytes>, response: HttpResponse) {

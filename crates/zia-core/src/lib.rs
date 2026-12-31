@@ -28,9 +28,10 @@ pub mod tls;
 pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig};
 pub use event_loop::{
     cancel_fetch, cancel_timer, close_http_server, create_deferred, reply_http_request,
-    schedule_timer, settle_promise_after, spawn_fetch_http, spawn_read_file, spawn_read_text_file,
-    spawn_stat, spawn_write_file, start_http_server, take_http_request_headers, HttpDispatcher,
-    HttpRequestId, ServerId, TimerId,
+    reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
+    reply_http_stream_start, schedule_timer, settle_promise_after, spawn_fetch_http,
+    spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
+    take_http_request_headers, HttpDispatcher, HttpRequestId, ServerId, TimerId,
 };
 use event_loop::{
     host_value_to_js, spawn_command, AsyncCommand, CompletionEvent, CompletionQueue, EventLoopState,

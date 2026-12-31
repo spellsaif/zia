@@ -11,8 +11,9 @@ use std::time::Duration;
 use zia_core::{
     bind_reuseport_listener, cancel_fetch, cancel_timer, close_http_server, create_deferred,
     digest_bytes, fill_random_bytes, hmac_sign, hmac_verify, load_tls_acceptor_from_paths,
-    normalize_tls_domain, reply_http_request, schedule_timer, spawn_fetch_http, spawn_read_file,
-    spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
+    normalize_tls_domain, reply_http_request, reply_http_stream_abort, reply_http_stream_chunk,
+    reply_http_stream_close, reply_http_stream_start, schedule_timer, spawn_fetch_http,
+    spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
     take_http_request_headers, ConsoleState, Ctx, HttpRequestId, HttpResponse, MonotonicClock,
     Permissions, PromiseId, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo,
 };
@@ -46,6 +47,8 @@ pub fn install_core(rt: &mut Runtime) {
     );
     rt.eval_bootstrap(include_str!("abort.js"))
         .expect("abort.js bootstrap must execute cleanly");
+    rt.eval_bootstrap(include_str!("streams.js"))
+        .expect("streams.js bootstrap must execute cleanly");
     rt.define_global("__ziaUrlParse", 2, zia_url_parse);
     rt.define_global("__ziaUtf8Encode", 1, zia_utf8_encode);
     rt.define_global("__ziaUtf8Decode", 1, zia_utf8_decode);
@@ -57,6 +60,10 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaHttpClose", 1, zia_http_close);
     rt.define_global("__ziaHttpReply", 5, zia_http_reply);
     rt.define_global("__ziaHttpFail", 2, zia_http_fail);
+    rt.define_global("__ziaHttpStreamStart", 4, zia_http_stream_start);
+    rt.define_global("__ziaHttpStreamChunk", 2, zia_http_stream_chunk);
+    rt.define_global("__ziaHttpStreamClose", 1, zia_http_stream_close);
+    rt.define_global("__ziaHttpStreamAbort", 1, zia_http_stream_abort);
     let dispatcher = rt
         .eval_bootstrap_value(include_str!("serve.js"))
         .expect("serve.js bootstrap must execute cleanly");
@@ -467,31 +474,9 @@ fn zia_http_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     Ok(Value::Undefined)
 }
 
-fn zia_http_reply(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let request_id = match args.first() {
-        Some(Value::Num(n)) => *n as HttpRequestId,
-        Some(v) => ctx.coerce_number(v)? as HttpRequestId,
-        None => 0,
-    };
-    let status = match args.get(1) {
-        Some(Value::Num(n)) => *n as u16,
-        Some(v) => ctx.coerce_number(v)? as u16,
-        None => 200,
-    };
-    let status_text = match args.get(2) {
-        Some(Value::Str(s)) => {
-            if s.is_empty() {
-                String::new()
-            } else {
-                s.to_string()
-            }
-        }
-        Some(v) => ctx.coerce_string(v)?.to_string(),
-        None => String::new(),
-    };
-
+fn extract_flat_headers(ctx: &mut Ctx, arg: Option<&Value>) -> Vec<(String, String)> {
     let mut headers = Vec::new();
-    if let Some(header_arr) = args.get(3) {
+    if let Some(header_arr) = arg {
         if !matches!(header_arr, Value::Null | Value::Undefined) {
             let len = ctx
                 .member_get(header_arr, "length")
@@ -526,6 +511,33 @@ fn zia_http_reply(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
             }
         }
     }
+    headers
+}
+
+fn zia_http_reply(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let request_id = match args.first() {
+        Some(Value::Num(n)) => *n as HttpRequestId,
+        Some(v) => ctx.coerce_number(v)? as HttpRequestId,
+        None => 0,
+    };
+    let status = match args.get(1) {
+        Some(Value::Num(n)) => *n as u16,
+        Some(v) => ctx.coerce_number(v)? as u16,
+        None => 200,
+    };
+    let status_text = match args.get(2) {
+        Some(Value::Str(s)) => {
+            if s.is_empty() {
+                String::new()
+            } else {
+                s.to_string()
+            }
+        }
+        Some(v) => ctx.coerce_string(v)?.to_string(),
+        None => String::new(),
+    };
+
+    let headers = extract_flat_headers(ctx, args.get(3));
 
     let body = match args.get(4) {
         Some(Value::Str(s)) => s.as_bytes().to_vec(),
@@ -549,6 +561,72 @@ fn zia_http_reply(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
             body,
         },
     );
+    Ok(Value::Undefined)
+}
+
+fn zia_http_stream_start(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let request_id = match args.first() {
+        Some(Value::Num(n)) => *n as HttpRequestId,
+        Some(v) => ctx.coerce_number(v)? as HttpRequestId,
+        None => 0,
+    };
+    let status = match args.get(1) {
+        Some(Value::Num(n)) => *n as u16,
+        Some(v) => ctx.coerce_number(v)? as u16,
+        None => 200,
+    };
+    let status_text = match args.get(2) {
+        Some(Value::Str(s)) => s.to_string(),
+        Some(v) => ctx.coerce_string(v)?.to_string(),
+        None => String::new(),
+    };
+    let headers = extract_flat_headers(ctx, args.get(3));
+    Ok(Value::Bool(reply_http_stream_start(
+        ctx,
+        request_id,
+        status,
+        status_text,
+        headers,
+    )))
+}
+
+fn zia_http_stream_chunk(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let request_id = match args.first() {
+        Some(Value::Num(n)) => *n as HttpRequestId,
+        Some(v) => ctx.coerce_number(v)? as HttpRequestId,
+        None => 0,
+    };
+    let chunk = match args.get(1) {
+        Some(Value::Str(s)) => s.as_bytes().to_vec(),
+        Some(Value::Null | Value::Undefined) | None => Vec::new(),
+        Some(v) => {
+            if let Some(bytes) = ctx.uint8array_bytes(v) {
+                bytes.into_owned()
+            } else {
+                ctx.typed_array_bytes(v).unwrap_or_default()
+            }
+        }
+    };
+    Ok(Value::Bool(reply_http_stream_chunk(ctx, request_id, chunk)))
+}
+
+fn zia_http_stream_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let request_id = match args.first() {
+        Some(Value::Num(n)) => *n as HttpRequestId,
+        Some(v) => ctx.coerce_number(v)? as HttpRequestId,
+        None => 0,
+    };
+    reply_http_stream_close(ctx, request_id);
+    Ok(Value::Undefined)
+}
+
+fn zia_http_stream_abort(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let request_id = match args.first() {
+        Some(Value::Num(n)) => *n as HttpRequestId,
+        Some(v) => ctx.coerce_number(v)? as HttpRequestId,
+        None => 0,
+    };
+    reply_http_stream_abort(ctx, request_id);
     Ok(Value::Undefined)
 }
 
