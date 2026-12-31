@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/candidate
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,17 +19,36 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: isolated-web-api-evidence-v1
       - name: Build baseline
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           git worktree add --detach "$RUNNER_TEMP/zia-base" "$BASE_SHA"
-          cargo build --manifest-path "$RUNNER_TEMP/zia-base/Cargo.toml" --release --locked -p zia-cli
-          cp target/release/zia "$RUNNER_TEMP/zia-baseline"
+          test "$(git -C "$RUNNER_TEMP/zia-base" rev-parse HEAD)" = "$BASE_SHA"
+          cargo build --manifest-path "$RUNNER_TEMP/zia-base/Cargo.toml" --target-dir "$RUNNER_TEMP/zia-baseline-target" --release --locked -p zia-cli
+          cp "$RUNNER_TEMP/zia-baseline-target/release/zia" "$RUNNER_TEMP/zia-baseline"
       - name: Build candidate
-        run: cargo build --release --locked -p zia-cli
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          cargo build --release --locked -p zia-cli
+          if cmp -s "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia"; then
+            echo "Baseline and candidate unexpectedly identical" >&2
+            exit 1
+          fi
+          {
+            printf 'baseline commit: %s\n' "$(git -C "$RUNNER_TEMP/zia-base" rev-parse HEAD)"
+            sha256sum "$RUNNER_TEMP/zia-baseline"
+            printf 'candidate commit: %s\n' "$HEAD_SHA"
+            sha256sum "$CARGO_TARGET_DIR/release/zia"
+          } | tee target/web-api-build-provenance.txt
       - name: Same-runner comparison (raw samples, no automatic performance claim)
-        run: python3 scripts/web_api_compare.py event "$RUNNER_TEMP/zia-baseline" "$PWD/target/release/zia"
+        run: python3 scripts/web_api_compare.py event "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia"
+      - name: Measure abort lifecycle stages (separate processes, raw samples)
+        run: python3 scripts/profile_abort_lifecycle.py "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia"
       - uses: actions/checkout@v4
         with:
           repository: web-platform-tests/wpt
@@ -37,11 +56,13 @@ jobs:
           path: wpt-checkout
           sparse-checkout: dom/events
       - name: Run pinned standalone EventTarget subset
-        run: python3 scripts/run_wpt_event_subset.py --wpt wpt-checkout --binary target/release/zia --output target/wpt-web-api.json
+        run: python3 scripts/run_wpt_event_subset.py --wpt wpt-checkout --binary "$CARGO_TARGET_DIR/release/zia" --output target/wpt-web-api.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: event-draft-evidence
           path: |
+            target/web-api-build-provenance.txt
             target/web-api-comparison.json
             target/wpt-web-api.json
+            target/abort-lifecycle-profile.json
