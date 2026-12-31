@@ -49,3 +49,32 @@ fn utf8_decoder_contracts() {
         "#,
     );
 }
+
+#[test]
+fn utf8_scalar_boundary_and_fast_path() {
+    contract(
+        r#"
+        const eq = (a, b) => { if (a !== b) throw new Error("scalar boundary mismatch"); };
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder();
+        eq(Array.from(encoder.encode("\uD800")).join(","), "239,191,189");
+        eq(decoder.decode(encoder.encode("\uDC00\uD800")), "\uFFFD\uFFFD");
+        eq(decoder.decode(encoder.encode("\uD834\uDD1E")), "\uD834\uDD1E");
+        const scalar = String.fromCodePoint(0x10ffff);
+        eq(decoder.decode(new Uint8Array([0xf4, 0x8f, 0xbf, 0xbf])), scalar);
+        eq(Array.from(encoder.encode(scalar)).join(","), "244,143,191,191");
+        const bom = new Uint8Array([0xef, 0xbb, 0xbf, 65]);
+        eq(decoder.decode(bom), "A");
+        eq(decoder.decode(bom, {}), "A");
+        eq(decoder.decode(bom, {stream:true}), "A");
+        eq(decoder.decode(bom), "\uFEFFA");
+        eq(decoder.decode(bom), "A");
+        const fatal = new TextDecoder("utf-8", {fatal:true});
+        let threw = false;
+        try { fatal.decode(new Uint8Array([0xff])); }
+        catch (error) { threw = error instanceof TypeError; }
+        eq(threw, true);
+        eq(fatal.decode(new Uint8Array([65])), "A");
+        "#,
+    );
+}
