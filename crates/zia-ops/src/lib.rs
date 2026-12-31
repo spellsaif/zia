@@ -10,13 +10,14 @@ use std::time::Duration;
 
 use zia_core::{
     asym_sign, asym_verify, bind_reuseport_listener, cancel_fetch, cancel_timer, close_http_server,
-    create_deferred, digest_bytes, fill_random_bytes, generate_asym_key, hmac_sign, hmac_verify,
-    import_asym_key, load_tls_acceptor_from_paths, normalize_tls_domain, reply_http_request,
-    reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
+    connect_ws_client, create_deferred, digest_bytes, fill_random_bytes, generate_asym_key,
+    hmac_sign, hmac_verify, import_asym_key, load_tls_acceptor_from_paths, normalize_tls_domain,
+    reply_http_request, reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
     reply_http_stream_start, schedule_timer, spawn_fetch_http, spawn_read_file,
     spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
-    take_http_request_headers, ConsoleState, Ctx, HttpRequestId, HttpResponse, MonotonicClock,
-    Permissions, PromiseId, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo,
+    take_http_request_headers, upgrade_http_to_ws, ws_close, ws_send_binary, ws_send_text,
+    ConsoleState, Ctx, HttpRequestId, HttpResponse, MonotonicClock, Permissions, PromiseId,
+    Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo, WsId,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
@@ -58,6 +59,16 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaHttpRequestHeaders", 1, zia_http_request_headers);
     rt.eval_bootstrap(include_str!("web_http.js"))
         .expect("web_http.js bootstrap must execute cleanly");
+
+    rt.define_global("__ziaWsUpgrade", 2, zia_ws_upgrade);
+    rt.define_global("__ziaWsConnect", 1, zia_ws_connect);
+    rt.define_global("__ziaWsSendText", 2, zia_ws_send_text);
+    rt.define_global("__ziaWsSendBinary", 2, zia_ws_send_binary);
+    rt.define_global("__ziaWsClose", 3, zia_ws_close);
+    let ws_dispatcher = rt
+        .eval_bootstrap_value(include_str!("ws.js"))
+        .expect("ws.js bootstrap must execute cleanly");
+    rt.set_ws_dispatcher(ws_dispatcher);
 
     rt.define_global("__ziaHttpStart", 5, zia_http_start);
     rt.define_global("__ziaHttpClose", 1, zia_http_close);
@@ -1091,4 +1102,72 @@ fn zia_asym_verify(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
     let ok = asym_verify(&alg, &curve, &hash, &pub_raw, &sig, &data)
         .map_err(|msg| ctx.make_error("Error", msg))?;
     Ok(Value::Bool(ok))
+}
+
+fn zia_ws_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let request_id = ctx.coerce_number(args.first().unwrap_or(&Value::Num(0.0)))? as HttpRequestId;
+    let key = ctx
+        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
+        .to_string();
+    Ok(match upgrade_http_to_ws(ctx, request_id, &key) {
+        Some(ws_id) => Value::Num(ws_id as f64),
+        None => Value::Null,
+    })
+}
+
+fn zia_ws_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let raw_url = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    let parsed = url::Url::parse(&raw_url)
+        .map_err(|_| ctx.make_error("SyntaxError", format!("Invalid WebSocket URL: {raw_url}")))?;
+    if parsed.scheme() != "ws" {
+        return Err(ctx.make_error(
+            "SyntaxError",
+            format!("Unsupported WebSocket URL scheme: {}:", parsed.scheme()),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ctx.make_error("SyntaxError", "WebSocket URL missing host"))?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let host_header = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.clone(),
+    };
+    let path = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    // Enforce --allow-net BEFORE DNS resolution so denied hosts leak zero queries.
+    check_net_perm(ctx, &host, port)?;
+    let addr = format!("{host}:{port}")
+        .to_socket_addrs()
+        .map_err(|err| ctx.make_error("Error", format!("failed to resolve {host}:{port}: {err}")))?
+        .next()
+        .ok_or_else(|| ctx.make_error("Error", format!("no addresses found for {host}:{port}")))?;
+    let ws_id = connect_ws_client(ctx, addr, host_header, path);
+    Ok(Value::Num(ws_id as f64))
+}
+
+fn zia_ws_send_text(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let ws_id = ctx.coerce_number(args.first().unwrap_or(&Value::Num(0.0)))? as WsId;
+    let text = ctx
+        .coerce_string(args.get(1).unwrap_or(&Value::Str("".into())))?
+        .to_string();
+    Ok(Value::Bool(ws_send_text(ctx, ws_id, text)))
+}
+
+fn zia_ws_send_binary(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let ws_id = ctx.coerce_number(args.first().unwrap_or(&Value::Num(0.0)))? as WsId;
+    let bytes = extract_view_bytes(ctx, args.get(1), "WebSocket.send")?;
+    Ok(Value::Bool(ws_send_binary(ctx, ws_id, bytes)))
+}
+
+fn zia_ws_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let ws_id = ctx.coerce_number(args.first().unwrap_or(&Value::Num(0.0)))? as WsId;
+    let code = ctx.coerce_number(args.get(1).unwrap_or(&Value::Num(1000.0)))? as u16;
+    let reason = ctx
+        .coerce_string(args.get(2).unwrap_or(&Value::Str("".into())))?
+        .to_string();
+    Ok(Value::Bool(ws_close(ctx, ws_id, code, reason)))
 }

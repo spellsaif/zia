@@ -23,6 +23,10 @@ use crate::http::{
 };
 use crate::promise::{HostValue, PromiseId, PromiseTable};
 use crate::tls;
+use crate::ws::{
+    compute_accept_key, drive_ws_connection, generate_client_key, parse_upgrade_response,
+    serialize_upgrade_response, WsEvent, WsId, WsOutMsg, WsSender,
+};
 
 /// Monotonic, never-reused identifier for a scheduled timer (starts at 1).
 pub type TimerId = u64;
@@ -112,6 +116,12 @@ pub enum HttpReply {
         headers: Vec<(String, String)>,
         body: Rc<HttpStreamBody>,
     },
+    /// HTTP/1.1 101 Switching Protocols upgrade to an RFC 6455 WebSocket connection.
+    WsUpgrade {
+        ws_id: WsId,
+        accept_key: String,
+        sender: Rc<WsSender>,
+    },
 }
 
 /// Single-threaded oneshot slot carrying an [`HttpReply`] back to a `compio` connection task.
@@ -166,6 +176,7 @@ impl HttpReplySlot {
                 headers,
                 body: Vec::new(),
             },
+            HttpReply::WsUpgrade { .. } => HttpResponse::internal_error("unexpected ws upgrade"),
         }
     }
 }
@@ -231,6 +242,13 @@ pub enum AsyncCommand {
         tls: Option<(TlsConnector, String)>,
         cancel: Rc<FetchCancel>,
     },
+    WsConnect {
+        ws_id: WsId,
+        addr: SocketAddr,
+        host_header: String,
+        path: String,
+        sender: Rc<WsSender>,
+    },
 }
 
 /// Cooperative cancellation handle for an in-flight `fetch()` task on the thread-local loop.
@@ -262,6 +280,10 @@ pub enum CompletionEvent {
         server_id: ServerId,
         request: HttpRequest,
         reply: Rc<HttpReplySlot>,
+    },
+    WsEvent {
+        ws_id: WsId,
+        event: WsEvent,
     },
     ShutdownRequested,
     DrainComplete,
@@ -361,10 +383,12 @@ pub struct EventLoopState {
     next_timer_id: TimerId,
     next_server_id: ServerId,
     next_request_id: HttpRequestId,
+    next_ws_id: WsId,
     timers: HashMap<TimerId, TimerEntry>,
     servers: HashMap<ServerId, HttpServerEntry>,
     pending_replies: HashMap<HttpRequestId, PendingHttpRequest>,
     active_streams: HashMap<HttpRequestId, Rc<HttpStreamBody>>,
+    ws_senders: HashMap<WsId, Rc<WsSender>>,
     promise_io_bytes: HashMap<PromiseId, usize>,
     fetch_cancels: HashMap<PromiseId, Rc<FetchCancel>>,
     tls_client_config: Option<Arc<rustls::ClientConfig>>,
@@ -534,6 +558,14 @@ impl EventLoopState {
         self.timers.remove(&id)
     }
 
+    pub fn has_ws(&self) -> bool {
+        !self.ws_senders.is_empty()
+    }
+
+    pub fn remove_ws_sender(&mut self, id: WsId) {
+        self.ws_senders.remove(&id);
+    }
+
     pub fn reinsert_timer(&mut self, id: TimerId, entry: TimerEntry) {
         self.timers.insert(id, entry);
     }
@@ -543,7 +575,10 @@ impl EventLoopState {
 /// into Web `Request` objects and invokes the user's `Zia.serve` handler.
 pub struct HttpDispatcher(pub Value);
 
-async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
+/// Internal JS bridge function stored in `OpState` that dispatches WebSocket events.
+pub struct WsDispatcher(pub Value);
+
+async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsHalves + 'static>(
     mut stream: S,
     server_id: ServerId,
     queue: Rc<CompletionQueue>,
@@ -679,6 +714,37 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     let _ = stream.shutdown().await;
                     return;
                 }
+            }
+            HttpReply::WsUpgrade {
+                ws_id,
+                accept_key,
+                sender,
+            } => {
+                let upgrade_bytes = serialize_upgrade_response(&accept_key);
+                let BufResult(write_res, _) = stream.write_all(upgrade_bytes).await;
+                if write_res.is_err() || stream.flush().await.is_err() {
+                    queue.push_stream_event(CompletionEvent::WsEvent {
+                        ws_id,
+                        event: WsEvent::Close {
+                            code: 1006,
+                            reason: "Failed to write WebSocket upgrade response".to_string(),
+                            was_clean: false,
+                        },
+                    });
+                    return;
+                }
+                let leftover = if cursor > 0 {
+                    pending.drain(..cursor);
+                    pending
+                } else {
+                    pending
+                };
+                queue.push_stream_event(CompletionEvent::WsEvent {
+                    ws_id,
+                    event: WsEvent::Open,
+                });
+                drive_ws_connection(ws_id, stream, leftover, false, sender, queue, false).await;
+                return;
             }
         }
     }
@@ -909,6 +975,151 @@ pub fn spawn_command(
                         outcome
                     };
                     queue.push(CompletionEvent::SettlePromise { id, outcome });
+                })
+                .detach();
+        }
+        AsyncCommand::WsConnect {
+            ws_id,
+            addr,
+            host_header,
+            path,
+            sender,
+        } => {
+            io_rt
+                .spawn(async move {
+                    let key = match generate_client_key() {
+                        Ok(k) => k,
+                        Err(msg) => {
+                            queue.push_stream_event(CompletionEvent::WsEvent {
+                                ws_id,
+                                event: WsEvent::Error(msg.clone()),
+                            });
+                            queue.push(CompletionEvent::WsEvent {
+                                ws_id,
+                                event: WsEvent::Close {
+                                    code: 1006,
+                                    reason: msg,
+                                    was_clean: false,
+                                },
+                            });
+                            return;
+                        }
+                    };
+                    let mut stream = match compio::net::TcpStream::connect(addr).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let msg = format!("WebSocket connect to {addr} failed: {err}");
+                            queue.push_stream_event(CompletionEvent::WsEvent {
+                                ws_id,
+                                event: WsEvent::Error(msg.clone()),
+                            });
+                            queue.push(CompletionEvent::WsEvent {
+                                ws_id,
+                                event: WsEvent::Close {
+                                    code: 1006,
+                                    reason: msg,
+                                    was_clean: false,
+                                },
+                            });
+                            return;
+                        }
+                    };
+                    let req = format!(
+                        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                    )
+                    .into_bytes();
+                    let BufResult(wres, _) = stream.write_all(req).await;
+                    if wres.is_err() || stream.flush().await.is_err() {
+                        let msg = "Failed to send WebSocket handshake".to_string();
+                        queue.push_stream_event(CompletionEvent::WsEvent {
+                            ws_id,
+                            event: WsEvent::Error(msg.clone()),
+                        });
+                        queue.push(CompletionEvent::WsEvent {
+                            ws_id,
+                            event: WsEvent::Close {
+                                code: 1006,
+                                reason: msg,
+                                was_clean: false,
+                            },
+                        });
+                        return;
+                    }
+
+                    let expected_accept = compute_accept_key(&key);
+                    let mut buf = Vec::<u8>::with_capacity(1024);
+                    let mut scratch = vec![0u8; 1024];
+                    let leftover = loop {
+                        scratch.clear();
+                        scratch.resize(1024, 0);
+                        let BufResult(rres, sbuf) = stream.read(scratch).await;
+                        scratch = sbuf;
+                        match rres {
+                            Ok(0) | Err(_) => {
+                                let msg = "WebSocket handshake EOF".to_string();
+                                queue.push_stream_event(CompletionEvent::WsEvent {
+                                    ws_id,
+                                    event: WsEvent::Error(msg.clone()),
+                                });
+                                queue.push(CompletionEvent::WsEvent {
+                                    ws_id,
+                                    event: WsEvent::Close {
+                                        code: 1006,
+                                        reason: msg,
+                                        was_clean: false,
+                                    },
+                                });
+                                return;
+                            }
+                            Ok(n) => {
+                                buf.extend_from_slice(&scratch[..n]);
+                                match parse_upgrade_response(&buf) {
+                                    Ok(Some((accept, consumed))) => {
+                                        if accept != expected_accept {
+                                            let msg = "Invalid Sec-WebSocket-Accept".to_string();
+                                            queue.push_stream_event(CompletionEvent::WsEvent {
+                                                ws_id,
+                                                event: WsEvent::Error(msg.clone()),
+                                            });
+                                            queue.push(CompletionEvent::WsEvent {
+                                                ws_id,
+                                                event: WsEvent::Close {
+                                                    code: 1006,
+                                                    reason: msg,
+                                                    was_clean: false,
+                                                },
+                                            });
+                                            return;
+                                        }
+                                        buf.drain(..consumed);
+                                        break buf;
+                                    }
+                                    Ok(None) => continue,
+                                    Err(msg) => {
+                                        queue.push_stream_event(CompletionEvent::WsEvent {
+                                            ws_id,
+                                            event: WsEvent::Error(msg.clone()),
+                                        });
+                                        queue.push(CompletionEvent::WsEvent {
+                                            ws_id,
+                                            event: WsEvent::Close {
+                                                code: 1006,
+                                                reason: msg,
+                                                was_clean: false,
+                                            },
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    queue.push_stream_event(CompletionEvent::WsEvent {
+                        ws_id,
+                        event: WsEvent::Open,
+                    });
+                    drive_ws_connection(ws_id, stream, leftover, true, sender, queue, true).await;
                 })
                 .detach();
         }
@@ -1248,6 +1459,75 @@ pub fn cancel_fetch(ctx: &mut Ctx, id: PromiseId) -> bool {
     };
     cancel.cancel();
     true
+}
+
+/// Upgrades a pending HTTP/1.1 request to an RFC 6455 WebSocket connection.
+pub fn upgrade_http_to_ws(
+    ctx: &mut Ctx,
+    request_id: HttpRequestId,
+    sec_websocket_key: &str,
+) -> Option<WsId> {
+    let state = ctx.op_state().get_mut::<EventLoopState>()?;
+    let slot = state.take_http_reply(request_id)?;
+    state.next_ws_id += 1;
+    let ws_id = state.next_ws_id;
+    let sender = Rc::new(WsSender::default());
+    state.ws_senders.insert(ws_id, Rc::clone(&sender));
+    slot.send_reply(HttpReply::WsUpgrade {
+        ws_id,
+        accept_key: compute_accept_key(sec_websocket_key),
+        sender,
+    });
+    Some(ws_id)
+}
+
+/// Queues an outbound `ws://` client handshake on the thread-local `compio` loop.
+pub fn connect_ws_client(
+    ctx: &mut Ctx,
+    addr: SocketAddr,
+    host_header: String,
+    path: String,
+) -> WsId {
+    let state = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .expect("EventLoopState must be installed in Runtime");
+    state.next_ws_id += 1;
+    let ws_id = state.next_ws_id;
+    let sender = Rc::new(WsSender::default());
+    state.ws_senders.insert(ws_id, Rc::clone(&sender));
+    state.queue_command(AsyncCommand::WsConnect {
+        ws_id,
+        addr,
+        host_header,
+        path,
+        sender,
+    });
+    ws_id
+}
+
+/// Queues a UTF-8 text frame on an open WebSocket connection.
+pub fn ws_send_text(ctx: &mut Ctx, ws_id: WsId, text: String) -> bool {
+    ctx.op_state()
+        .get::<EventLoopState>()
+        .and_then(|s| s.ws_senders.get(&ws_id))
+        .is_some_and(|sender| sender.send(WsOutMsg::Text(text)))
+}
+
+/// Queues a binary frame on an open WebSocket connection.
+pub fn ws_send_binary(ctx: &mut Ctx, ws_id: WsId, bytes: Vec<u8>) -> bool {
+    ctx.op_state()
+        .get::<EventLoopState>()
+        .and_then(|s| s.ws_senders.get(&ws_id))
+        .is_some_and(|sender| sender.send(WsOutMsg::Binary(bytes)))
+}
+
+/// Queues a Close frame on an open WebSocket connection.
+pub fn ws_close(ctx: &mut Ctx, ws_id: WsId, code: u16, reason: String) -> bool {
+    ctx.op_state()
+        .get::<EventLoopState>()
+        .and_then(|s| s.ws_senders.get(&ws_id))
+        .is_some_and(|sender| sender.send(WsOutMsg::Close { code, reason }))
 }
 
 /// Converts a `Send`-safe [`HostValue`] into a JS [`Value`] on the isolate thread.

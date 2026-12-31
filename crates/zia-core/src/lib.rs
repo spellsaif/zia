@@ -25,15 +25,17 @@ pub mod permissions;
 pub mod promise;
 pub mod shutdown;
 pub mod tls;
+pub mod ws;
 
 pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig};
 pub use crypto::{asym_sign, asym_verify, generate_asym_key, import_asym_key, AsymKeyMaterial};
 pub use event_loop::{
-    cancel_fetch, cancel_timer, close_http_server, create_deferred, reply_http_request,
-    reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
+    cancel_fetch, cancel_timer, close_http_server, connect_ws_client, create_deferred,
+    reply_http_request, reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
     reply_http_stream_start, schedule_timer, settle_promise_after, spawn_fetch_http,
     spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
-    take_http_request_headers, HttpDispatcher, HttpRequestId, ServerId, TimerId,
+    take_http_request_headers, upgrade_http_to_ws, ws_close, ws_send_binary, ws_send_text,
+    HttpDispatcher, HttpRequestId, ServerId, TimerId, WsDispatcher,
 };
 use event_loop::{
     host_value_to_js, spawn_command, AsyncCommand, CompletionEvent, CompletionQueue, EventLoopState,
@@ -47,6 +49,7 @@ pub use permissions::{AllowRule, PermissionDenied, Permissions};
 pub use promise::{HostValue, PromiseId, PromiseTable};
 pub use shutdown::{install_signal_handlers, ShutdownSignal};
 pub use tls::{load_tls_acceptor_from_paths, normalize_tls_domain};
+pub use ws::{WsEvent, WsId};
 
 /// Internal JS helper that creates a `(promise, resolve, reject)` triple without
 /// polluting `globalThis`.
@@ -664,11 +667,16 @@ impl Runtime {
         self.engine.ctx().op_state().put(HttpDispatcher(dispatcher));
     }
 
+    /// Installs the internal JS WebSocket event dispatcher function used by `WebSocket` and `Zia.upgradeWebSocket`.
+    pub fn set_ws_dispatcher(&mut self, dispatcher: Value) {
+        self.engine.ctx().op_state().put(WsDispatcher(dispatcher));
+    }
+
     fn has_live_work(&mut self) -> bool {
         let state = self.engine.ctx().op_state();
         let loop_active = state
             .get::<EventLoopState>()
-            .is_some_and(|s| s.has_timers() || s.has_servers() || s.has_commands());
+            .is_some_and(|s| s.has_timers() || s.has_servers() || s.has_commands() || s.has_ws());
         let promises_active = state.get::<PromiseTable>().is_some_and(|p| !p.is_empty());
         loop_active || promises_active
     }
@@ -943,6 +951,56 @@ impl Runtime {
                         HttpResponse::internal_error(msg),
                     );
                 }
+            }
+            CompletionEvent::WsEvent { ws_id, event } => {
+                let is_close = matches!(event, WsEvent::Close { .. });
+                let dispatcher = {
+                    let state = self.engine.ctx().op_state();
+                    if is_close {
+                        if let Some(loop_state) = state.get_mut::<EventLoopState>() {
+                            loop_state.remove_ws_sender(ws_id);
+                        }
+                    }
+                    state.get::<WsDispatcher>().map(|d| d.0.clone())
+                };
+                let Some(dispatcher) = dispatcher else {
+                    return Ok(());
+                };
+                let args: Vec<Value> = match event {
+                    WsEvent::Open => vec![Value::Num(ws_id as f64), Value::Str("open".into())],
+                    WsEvent::Text(text) => vec![
+                        Value::Num(ws_id as f64),
+                        Value::Str("text".into()),
+                        Value::Str(text.into()),
+                    ],
+                    WsEvent::Binary(bytes) => {
+                        let arr = self
+                            .engine
+                            .ctx()
+                            .make_owned_uint8array(bytes)
+                            .unwrap_or(Value::Null);
+                        vec![Value::Num(ws_id as f64), Value::Str("binary".into()), arr]
+                    }
+                    WsEvent::Error(msg) => vec![
+                        Value::Num(ws_id as f64),
+                        Value::Str("error".into()),
+                        Value::Str(msg.into()),
+                    ],
+                    WsEvent::Close {
+                        code,
+                        reason,
+                        was_clean,
+                    } => vec![
+                        Value::Num(ws_id as f64),
+                        Value::Str("close".into()),
+                        Value::Num(code as f64),
+                        Value::Str(reason.into()),
+                        Value::Bool(was_clean),
+                    ],
+                };
+                let _ = self
+                    .engine
+                    .call_function(&dispatcher, Value::Undefined, &args);
             }
             CompletionEvent::ShutdownRequested | CompletionEvent::DrainComplete => {}
         }

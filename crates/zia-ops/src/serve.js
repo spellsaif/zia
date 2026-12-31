@@ -9,6 +9,7 @@
   const httpStreamAbort = globalThis.__ziaHttpStreamAbort;
   const makeIncomingRequest = Request._fromIncoming;
   const detachIncomingHeaders = Request._detachIncoming;
+  const wsUpgradeHook = globalThis.__ziaWsUpgradeHook;
 
   delete globalThis.__ziaHttpStart;
   delete globalThis.__ziaHttpClose;
@@ -18,6 +19,7 @@
   delete globalThis.__ziaHttpStreamChunk;
   delete globalThis.__ziaHttpStreamClose;
   delete globalThis.__ziaHttpStreamAbort;
+  delete globalThis.__ziaWsUpgradeHook;
   delete Request._fromIncoming;
   delete Request._detachIncoming;
 
@@ -136,6 +138,13 @@
       return;
     }
     detachIncomingHeaders(req);
+    const upgradeInfo = wsUpgradeHook ? res[wsUpgradeHook.token] : undefined;
+    if (upgradeInfo !== undefined) {
+      if (!wsUpgradeHook.start(requestId, upgradeInfo)) {
+        httpFail(requestId, "Failed to upgrade WebSocket connection");
+      }
+      return;
+    }
     const flatHeaders = extractFlatHeaders(res);
     if (res._stream !== null) {
       const stream = res._stream;
