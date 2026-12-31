@@ -44,9 +44,11 @@
   const decoderStates = new WeakMap();
   class TextDecoder {
     constructor(label = "utf-8", options = {}) {
-      const encoding = String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase();
-      if (!["utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8",
-            "unicode20utf8", "x-unicode20utf8"].includes(encoding)) {
+      const encoding = label === "utf-8" ? label :
+        String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase();
+      if (encoding !== "utf-8" && encoding !== "utf8" &&
+          encoding !== "unicode-1-1-utf-8" && encoding !== "unicode11utf8" &&
+          encoding !== "unicode20utf8" && encoding !== "x-unicode20utf8") {
         throw new RangeError("Unsupported encoding: " + encoding);
       }
       decoderStates.set(this, {
@@ -58,8 +60,14 @@
     get encoding() { return "utf-8"; }
     get fatal() { return decoderStates.get(this).fatal; }
     get ignoreBOM() { return decoderStates.get(this).ignoreBOM; }
-    decode(input, options = {}) {
+    decode(input, options) {
       const state = decoderStates.get(this);
+      if (!state) throw new TypeError("Expected TextDecoder");
+      // Ordinary decode calls never need stream state or JS-side BOM handling.
+      // The native op validates bytes, strips a leading BOM and decodes in one pass.
+      if (options === undefined && !state.streaming && input instanceof Uint8Array) {
+        return utf8Decode(input, state.fatal, !state.ignoreBOM);
+      }
       let bytes;
       if (input === undefined) bytes = new Uint8Array(0);
       else if (input instanceof Uint8Array) bytes = input;
@@ -68,6 +76,9 @@
         bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
       } else throw new TypeError("Expected BufferSource");
       const streaming = Boolean(options && options.stream);
+      if (!streaming && !state.streaming) {
+        return utf8Decode(bytes, state.fatal, !state.ignoreBOM);
+      }
       if (!state.streaming) {
         state.pending = null;
         state.bomSeen = false;
