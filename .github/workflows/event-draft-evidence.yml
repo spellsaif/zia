@@ -1,0 +1,47 @@
+name: EventTarget draft evidence
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  evidence:
+    if: github.head_ref == 'feat/web-event-target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/zia-base" "$BASE_SHA"
+          cargo build --manifest-path "$RUNNER_TEMP/zia-base/Cargo.toml" --release --locked -p zia-cli
+          cp target/release/zia "$RUNNER_TEMP/zia-baseline"
+      - name: Build candidate
+        run: cargo build --release --locked -p zia-cli
+      - name: Same-runner comparison (raw samples, no automatic performance claim)
+        run: python3 scripts/web_api_compare.py event "$RUNNER_TEMP/zia-baseline" "$PWD/target/release/zia"
+      - uses: actions/checkout@v4
+        with:
+          repository: web-platform-tests/wpt
+          ref: c2ded94c20d9e7b6fdba62966c3036960099d871
+          path: wpt-checkout
+          sparse-checkout: dom/events
+      - name: Run pinned standalone EventTarget subset
+        run: python3 scripts/run_wpt_event_subset.py --wpt wpt-checkout --binary target/release/zia --output target/wpt-web-api.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: event-draft-evidence
+          path: |
+            target/web-api-comparison.json
+            target/wpt-web-api.json
