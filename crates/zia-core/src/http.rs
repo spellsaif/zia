@@ -60,7 +60,9 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 fn field_value(s: &str) -> bool {
@@ -76,7 +78,10 @@ fn field(line: &str) -> Result<(String, String), String> {
     if !token(name) || !field_value(value) {
         return Err("invalid HTTP field".into());
     }
-    Ok((name.to_ascii_lowercase(), value.trim_matches([' ', '\t']).to_owned()))
+    Ok((
+        name.to_ascii_lowercase(),
+        value.trim_matches([' ', '\t']).to_owned(),
+    ))
 }
 
 fn record_length(length: &mut Option<usize>, value: &str) -> Result<(), String> {
@@ -85,7 +90,9 @@ fn record_length(length: &mut Option<usize>, value: &str) -> Result<(), String> 
         if !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err("invalid Content-Length".into());
         }
-        let size = digits.parse::<usize>().map_err(|_| "invalid Content-Length")?;
+        let size = digits
+            .parse::<usize>()
+            .map_err(|_| "invalid Content-Length")?;
         if length.is_some_and(|n| n != size) {
             return Err("inconsistent Content-Length".into());
         }
@@ -95,7 +102,7 @@ fn record_length(length: &mut Option<usize>, value: &str) -> Result<(), String> 
 }
 
 pub(crate) fn valid_head(reason: &str, fields: &[(String, String)]) -> bool {
-    field_value(reason) && fields.iter().all(|(k,v)| token(k) && field_value(v))
+    field_value(reason) && fields.iter().all(|(k, v)| token(k) && field_value(v))
 }
 
 pub(crate) fn no_content(status: u16) -> bool {
@@ -134,7 +141,11 @@ pub fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, St
     let version = parts
         .next()
         .ok_or_else(|| "missing HTTP version".to_string())?;
-    if !token(method) || !valid_target(target) || parts.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+    if !token(method)
+        || !valid_target(target)
+        || parts.next().is_some()
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
         return Err(format!("invalid HTTP request line: {request_line}"));
     }
 
@@ -211,7 +222,12 @@ pub fn serialize_http_response_into(out: &mut Vec<u8>, resp: &HttpResponse, keep
     serialize_response(out, resp, keep_alive, false);
 }
 
-pub(crate) fn serialize_response(out: &mut Vec<u8>, resp: &HttpResponse, keep_alive: bool, head: bool) {
+pub(crate) fn serialize_response(
+    out: &mut Vec<u8>,
+    resp: &HttpResponse,
+    keep_alive: bool,
+    head: bool,
+) {
     if !valid_head(&resp.status_text, &resp.headers) {
         out.clear();
         out.extend_from_slice(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
@@ -231,7 +247,10 @@ pub(crate) fn serialize_response(out: &mut Vec<u8>, resp: &HttpResponse, keep_al
     out.extend_from_slice(reason.as_bytes());
     out.extend_from_slice(b"\r\n");
     for (name, value) in &resp.headers {
-        if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("connection") {
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("connection")
+        {
             continue;
         }
         if name.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -245,7 +264,14 @@ pub(crate) fn serialize_response(out: &mut Vec<u8>, resp: &HttpResponse, keep_al
     }
     if (!no_content(resp.status) && (!head || !resp.body.is_empty())) || resp.status == 205 {
         out.extend_from_slice(b"content-length: ");
-        push_usize(out, if resp.status == 205 { 0 } else { resp.body.len() });
+        push_usize(
+            out,
+            if resp.status == 205 {
+                0
+            } else {
+                resp.body.len()
+            },
+        );
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(if keep_alive {
@@ -253,7 +279,9 @@ pub(crate) fn serialize_response(out: &mut Vec<u8>, resp: &HttpResponse, keep_al
     } else {
         b"connection: close\r\n\r\n".as_slice()
     });
-    if !head && !no_content(resp.status) { out.extend_from_slice(&resp.body); }
+    if !head && !no_content(resp.status) {
+        out.extend_from_slice(&resp.body);
+    }
 }
 
 /// Serializes HTTP/1.1 response headers for a `Transfer-Encoding: chunked` stream.
@@ -265,9 +293,16 @@ pub fn serialize_http_stream_head_into(
     keep_alive: bool,
 ) {
     if !valid_head(status_text, headers) || no_content(status) {
-        serialize_http_response_into(out, &HttpResponse {
-            status, status_text: status_text.into(), headers: headers.to_vec(), body: Vec::new()
-        }, keep_alive);
+        serialize_http_response_into(
+            out,
+            &HttpResponse {
+                status,
+                status_text: status_text.into(),
+                headers: headers.to_vec(),
+                body: Vec::new(),
+            },
+            keep_alive,
+        );
         return;
     }
     let reason = if status_text.is_empty() {
@@ -336,7 +371,11 @@ pub fn serialize_http_request(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Vec<u8> {
-    if !token(method) || !valid_target(target) || !valid_target(host_header) || !valid_head("", headers) {
+    if !token(method)
+        || !valid_target(target)
+        || !valid_target(host_header)
+        || !valid_head("", headers)
+    {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(128 + body.len());
@@ -344,7 +383,11 @@ pub fn serialize_http_request(
     out.extend_from_slice(format!("host: {host_header}\r\n").as_bytes());
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
-        if lower == "transfer-encoding" || lower == "host" || lower == "content-length" || lower == "connection" {
+        if lower == "transfer-encoding"
+            || lower == "host"
+            || lower == "content-length"
+            || lower == "connection"
+        {
             continue;
         }
         out.extend_from_slice(format!("{lower}: {value}\r\n").as_bytes());
@@ -466,7 +509,8 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
                 if end > MAX_HEADER_BYTES {
                     return Err("trailer section too large".into());
                 }
-                let lines = std::str::from_utf8(&trailers[..end]).map_err(|_| "invalid trailers")?;
+                let lines =
+                    std::str::from_utf8(&trailers[..end]).map_err(|_| "invalid trailers")?;
                 for line in lines.split("\r\n") {
                     field(line)?;
                 }
@@ -495,7 +539,8 @@ mod message_contracts {
 
     #[test]
     fn connection_options_and_lengths_are_consistent() {
-        let request = b"POST / HTTP/1.1\r\nConnection: keep-alive, close\r\nContent-Length: 2, 2\r\n\r\nok";
+        let request =
+            b"POST / HTTP/1.1\r\nConnection: keep-alive, close\r\nContent-Length: 2, 2\r\n\r\nok";
         let (req, used) = parse_http_request(request).unwrap().unwrap();
         assert_eq!(used, request.len());
         assert_eq!(req.body, b"ok");
@@ -511,7 +556,10 @@ mod message_contracts {
     fn framing_and_no_content_contracts() {
         assert_eq!(decode_chunked_body(b"2\r\nok\r\n0\r\n\r\n").unwrap(), b"ok");
         assert!(decode_chunked_body(b"0\r\n").is_err());
-        assert_eq!(decode_chunked_body(b"0\r\nx-end: yes\r\n\r\n").unwrap(), b"");
+        assert_eq!(
+            decode_chunked_body(b"0\r\nx-end: yes\r\n\r\n").unwrap(),
+            b""
+        );
         let head = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n";
         assert!(parse_response(head, true).unwrap().body.is_empty());
         assert!(parse_http_response(head).is_err());

@@ -274,7 +274,11 @@ async fn send_h2_stream_response(
     }
 }
 
-fn send_h2_response(respond: &mut h2::server::SendResponse<Bytes>, response: HttpResponse, head: bool) {
+fn send_h2_response(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    response: HttpResponse,
+    head: bool,
+) {
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = Response::builder().status(status);
     let no_content = crate::http::no_content(response.status);

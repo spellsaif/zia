@@ -381,7 +381,10 @@ fn head_sends_headers_without_response_bytes() {
     let (mut rt, rx) = runtime_with_ready_channel();
     let client = thread::spawn(move || {
         let port = rx.recv().unwrap();
-        send_http(port, b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        send_http(
+            port,
+            b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
     });
     rt.eval_script(
         r#"

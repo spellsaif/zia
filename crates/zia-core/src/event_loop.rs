@@ -704,9 +704,17 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsH
                 body,
             } => {
                 let keep_alive = keep_alive && !queue.is_draining();
-                if head_request || crate::http::no_content(status) || !crate::http::valid_head(&status_text, &headers) {
+                if head_request
+                    || crate::http::no_content(status)
+                    || !crate::http::valid_head(&status_text, &headers)
+                {
                     body.abort();
-                    let response = HttpResponse { status, status_text, headers, body: Vec::new() };
+                    let response = HttpResponse {
+                        status,
+                        status_text,
+                        headers,
+                        body: Vec::new(),
+                    };
                     crate::http::serialize_response(&mut wire, &response, keep_alive, head_request);
                     let BufResult(result, buf) = stream.write_all(wire).await;
                     wire = buf;
