@@ -41,7 +41,7 @@
       "type": "string",
       "enum": ["auto", "bytecode", "jit"],
       "default": "auto",
-      "description": "Risk-adaptive execution tier: 'auto' and 'bytecode' stay in bytecode mode; 'jit' enables native JIT."
+      "description": "Risk-adaptive execution tier: 'auto' uses bytecode for `zia run`/`zia eval`/`--sandbox` and native JIT for unsandboxed `zia serve`; 'bytecode' forces bytecode; 'jit' forces native JIT (including under `--sandbox`)."
     }
   }
 }

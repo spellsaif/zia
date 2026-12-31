@@ -49,8 +49,9 @@ Modern JavaScript runtimes force developers into painful trade-offs:
   * **Large payloads (≥ 4 KB):** Transfer ownership of pinned `Vec<u8>` allocations to the kernel via `compio`'s `BufResult` model (with future `lumen` fork support for zero-copy `ArrayBuffer` detachment/re-attachment).
 
 ### 3.4 Risk-Adaptive JIT Gating
-* **Default Mode (Safe / Low-RAM):** Runs scripts in `lumen`'s register-based bytecode interpreter (`LUMEN_TIER=bytecode`), slashing baseline RAM and removing the JIT attack surface.
-* **Compute Mode (`--jit` or `"jit": "jit"` in `zia.jsonc`):** Enables `lumen`'s native x86-64/ARM64 JIT tier explicitly for trusted, compute-heavy workloads.
+* **Bytecode by Default for Scripts & Sandbox:** `zia run`, `zia eval`, and any execution under `--sandbox` default to `lumen`'s register-based bytecode interpreter (`Tier::Bytecode`), keeping baseline RAM low and removing the JIT attack surface.
+* **Auto-JIT for Unsandboxed Servers:** Unsandboxed `zia serve` defaults to `Tier::Jit` when `"jit"` is `"auto"` or unset.
+* **Explicit Override:** Passing `--jit` or setting `"jit": "jit"` in `zia.json` / `zia.jsonc` explicitly enables `lumen`'s native x86-64/ARM64 JIT tier (and `"jit": "bytecode"` forces bytecode even for `zia serve`). Note that an explicit `"jit": "jit"` in config is currently respected even when `--sandbox` is passed.
 
 ### 3.5 Opt-In Sandbox & Capability Permissions
 * **Default Mode (Zero Friction):** `zia run app.ts` runs with full local system access by default (matching Node.js and Bun ergonomics) to avoid CLI flag fatigue.
