@@ -77,7 +77,7 @@ pub fn install_core(rt: &mut Runtime) {
     eval_snap!(rt, "form_data");
     rt.define_global("__ziaUrlParse", 2, zia_url_parse);
     rt.define_global("__ziaUtf8Encode", 1, zia_utf8_encode);
-    rt.define_global("__ziaUtf8Decode", 1, zia_utf8_decode);
+    rt.define_global("__ziaUtf8Decode", 2, zia_utf8_decode);
     rt.define_global("__ziaHttpRequestHeaders", 1, zia_http_request_headers);
     eval_snap!(rt, "web_http");
 
@@ -417,7 +417,13 @@ fn zia_utf8_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
     } else {
         return Err(ctx.make_error("TypeError", "TextDecoder.decode requires a TypedArray"));
     };
-    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+    let decoded = if matches!(args.get(1), Some(Value::Bool(true))) {
+        std::str::from_utf8(&bytes)
+            .map_err(|_| ctx.make_error("TypeError", "Invalid UTF-8 sequence"))?
+            .to_owned()
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
     Ok(Value::Str(decoded.into()))
 }
 
