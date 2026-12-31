@@ -41,8 +41,11 @@
     return count;
   }
 
-  const decoderStates = new WeakMap();
   class TextDecoder {
+    // Low two bits are the native UTF-8 options: fatal, strip BOM.
+    #mode;
+    // Only streaming calls need a pending buffer and BOM state.
+    #stream = null;
     constructor(label = "utf-8", options = {}) {
       const encoding = label === "utf-8" ? label :
         String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase();
@@ -51,22 +54,21 @@
           encoding !== "unicode20utf8" && encoding !== "x-unicode20utf8") {
         throw new RangeError("Unsupported encoding: " + encoding);
       }
-      decoderStates.set(this, {
-        fatal: Boolean(options && options.fatal),
-        ignoreBOM: Boolean(options && options.ignoreBOM),
-        pending: null, bomSeen: false, streaming: false,
-      });
+      this.#mode = (options && options.fatal ? 1 : 0) |
+        (options && options.ignoreBOM ? 0 : 2);
     }
     get encoding() { return "utf-8"; }
-    get fatal() { return decoderStates.get(this).fatal; }
-    get ignoreBOM() { return decoderStates.get(this).ignoreBOM; }
+    get fatal() { return !!(this.#mode & 1); }
+    get ignoreBOM() { return !(this.#mode & 2); }
     decode(input, options) {
-      const state = decoderStates.get(this);
-      if (!state) throw new TypeError("Expected TextDecoder");
-      // Ordinary decode calls never need stream state or JS-side BOM handling.
-      // The native op validates bytes, strips a leading BOM and decodes in one pass.
-      if (options === undefined && !state.streaming && input instanceof Uint8Array) {
-        return utf8Decode(input, state.fatal, !state.ignoreBOM);
+      const mode = this.#mode;
+      let state = this.#stream;
+      if (options === undefined && state === null) {
+        if (input === undefined) return "";
+        // Probe native TypedArray bytes directly, avoiding JS instanceof and
+        // normalization for the common one-shot byte-view call.
+        const text = utf8Decode(input, mode | 4);
+        if (text !== undefined) return text;
       }
       let bytes;
       if (input === undefined) bytes = new Uint8Array(0);
@@ -76,14 +78,11 @@
         bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
       } else throw new TypeError("Expected BufferSource");
       const streaming = Boolean(options && options.stream);
-      if (!streaming && !state.streaming) {
-        return utf8Decode(bytes, state.fatal, !state.ignoreBOM);
-      }
-      if (!state.streaming) {
-        state.pending = null;
-        state.bomSeen = false;
-      }
-      state.streaming = streaming;
+      // Dictionary getters may reenter decode; do not reuse stale stream state.
+      state = this.#stream;
+      if (!streaming && state === null) return utf8Decode(bytes, mode);
+      if (state === null) state = { pending: null, bomSeen: false };
+      this.#stream = streaming ? state : null;
       if (state.pending !== null) {
         const merged = new Uint8Array(state.pending.length + bytes.length);
         merged.set(state.pending);
@@ -97,10 +96,10 @@
         state.pending = new Uint8Array(bytes.subarray(end));
         bytes = bytes.subarray(0, end);
       }
-      let text = utf8Decode(bytes, state.fatal);
+      let text = utf8Decode(bytes, mode & 1);
       if (!state.bomSeen && text.length > 0) {
         state.bomSeen = true;
-        if (!state.ignoreBOM && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+        if ((mode & 2) && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
       }
       return text;
     }
