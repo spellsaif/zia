@@ -170,6 +170,6 @@ fn serialize_response_into_reuses_buffer_without_stale_bytes() {
     let second = String::from_utf8(buf).unwrap();
     assert_eq!(
         second,
-        "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n"
+        "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
     );
 }

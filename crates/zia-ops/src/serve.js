@@ -152,15 +152,11 @@
       }
       return;
     }
-    if (res.bodyUsed || (res._stream && res._stream.locked) ||
-        (res._bodyStream && res._bodyStream.locked)) {
-      httpFail(requestId, "Response body is already used or locked");
-      return;
-    }
     const flatHeaders = extractFlatHeaders(res);
     if (res._stream !== null) {
       const stream = res._stream;
-      res._used = res._hasBody;
+      res._stream = null;
+      res.bodyUsed = true;
       if (!httpStreamStart(requestId, res.status, res.statusText || "", flatHeaders)) {
         return;
       }
@@ -168,7 +164,7 @@
       return;
     }
     const body = res._strBody !== null ? res._strBody : res._bytes;
-    res._used = res._hasBody;
+    res.bodyUsed = true;
     httpReply(requestId, res.status, res.statusText || "", flatHeaders, body);
   }
 

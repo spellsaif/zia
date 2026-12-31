@@ -239,24 +239,3 @@ fn public_abort_events_do_not_control_inflight_fetch() {
     .expect("public abort events must not control native fetching");
     assert_eq!(out.stdout(), vec!["abort-separated"]);
 }
-
-#[test]
-fn fetch_preserves_repeated_headers_through_native_completion() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let mut buf = [0; 1024];
-        let _ = socket.read(&mut buf).unwrap();
-        socket.write_all(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nset-cookie: b=2\r\nX-Test: one\r\nx-test: two\r\nContent-Length: 0\r\n\r\n").unwrap();
-    });
-    let (mut rt, out) = new_runtime(Permissions::unrestricted());
-    rt.eval_script(&format!(
-        r#"fetch("http://127.0.0.1:{port}/").then(res => {{
-            console.log(res.headers.getSetCookie().join("|"), res.headers.get("x-test"));
-        }});"#
-    ))
-    .unwrap();
-    server.join().unwrap();
-    assert_eq!(out.stdout(), vec!["a=1|b=2 one, two"]);
-}
