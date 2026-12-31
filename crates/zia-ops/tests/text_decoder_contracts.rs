@@ -78,3 +78,33 @@ fn utf8_scalar_boundary_and_fast_path() {
         "#,
     );
 }
+
+#[test]
+fn utf8_probe_and_lazy_stream_contract() {
+    contract(
+        r#"
+        const d = new TextDecoder();
+        const eq = (a, b) => { if (a !== b) throw new Error("probe mismatch"); };
+        const raw = new Uint8Array([0, 65, 66, 0]);
+        eq(d.decode(raw.subarray(1, 3)), "AB");
+        eq(d.decode(new Uint16Array(raw.buffer, 0, 2)), "\u0000AB\u0000");
+        eq(d.decode(new DataView(raw.buffer, 1, 2)), "AB");
+        eq(d.decode(new Uint8Array([65]).buffer), "A");
+        for (const bad of [null, 7, {}, "A"]) {
+            let threw = false;
+            try { d.decode(bad); } catch (error) { threw = error instanceof TypeError; }
+            eq(threw, true);
+        }
+        const middle = new Uint8Array([0xc3]);
+        eq(d.decode(middle, {stream:true}), "");
+        eq(d.decode(new Uint8Array([0xa9])), "é");
+        eq(d.decode(), "");
+        eq(d.decode(new Uint8Array([0xef, 0xbb, 0xbf, 65])), "A");
+        const opts = {get stream() {
+            eq(d.decode(new Uint8Array([0xc3]), {stream:true}), "");
+            return false;
+        }};
+        eq(d.decode(new Uint8Array([0xa9]), opts), "é");
+        "#,
+    );
+}
