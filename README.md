@@ -79,3 +79,7 @@ Optional `lumen` features are re-exported on `zia-core` (disabled by default to 
 ```sh
 cargo test -p zia-core --features intl,temporal
 ```
+
+## License
+
+Zia is licensed under the [MIT License](LICENSE).
