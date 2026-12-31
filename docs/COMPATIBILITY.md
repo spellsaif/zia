@@ -30,12 +30,11 @@ Installed in an isolated temp project and executed with `target/release/zia run`
 - `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoderStream`, `TextDecoderStream` (plus chunked HTTP/1.1 & native HTTP/2 streaming in `Zia.serve`)
 - `Blob`, `File`, `FormData` (RFC 7578 `multipart/form-data` & `application/x-www-form-urlencoded`; in-memory `FormData` parsing is bounded to `16 MiB` / `1024` parts, distinct from the `10 MiB` HTTP transport body limit in `zia-core`)
 - `crypto.randomUUID()`, `crypto.getRandomValues()`, `CryptoKey`, `crypto.subtle` (`digest`, `generateKey`, `importKey`/`exportKey` for `raw`/`pkcs8`/`jwk`, `sign`/`verify` for `HMAC`, `ECDSA` P-256/P-384, and `Ed25519`, `encrypt`/`decrypt` for `AES-GCM` 128/256 with 12-byte IV & 128-bit tag, and `deriveBits`/`deriveKey` for `HKDF` and `PBKDF2` via `ring`)
-- `WebSocket` client (`ws://`, with `--allow-net` enforced pre-DNS) and `Zia.upgradeWebSocket(req)` server upgrade (RFC 6455, lock-free duplex TCP, `1 MiB` frame cap)
+- `WebSocket` client (`ws://` & `wss://`, with `--allow-net` enforced pre-DNS) and `Zia.upgradeWebSocket(req)` server upgrade over HTTP and HTTPS (RFC 6455, `1 MiB` frame & send-queue cap)
 
 ## Known Gaps / Post-`v0.1.0`
 
 - Browser DOM event propagation and global error-event reporting are not implemented.
-- `wss://` / TLS WebSocket upgrades (currently plaintext TCP only)
 - Streaming outbound `fetch()` response bodies (currently buffered)
 - `TextDecoder` supports UTF-8 labels only; legacy encodings and UTF-16 decoding are not implemented.
 - `crypto.subtle` `RSA` and `AES-192-GCM`

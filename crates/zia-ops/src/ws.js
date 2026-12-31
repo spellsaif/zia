@@ -80,7 +80,7 @@
       }
 
       const parsed = new URL(String(url));
-      if (parsed.protocol !== "ws:") {
+      if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
         throw new SyntaxError(`Unsupported WebSocket URL scheme: ${parsed.protocol}`);
       }
       this.url = parsed.href;

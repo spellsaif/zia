@@ -6,6 +6,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::poll_fn;
+use std::io;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
@@ -254,15 +256,14 @@ fn decode_close_payload(payload: &[u8]) -> (u16, String) {
     (code, reason)
 }
 
-async fn read_exact_buffered<R: AsyncRead + Unpin>(
+async fn read_exact_buffered<R: WsRead>(
     reader: &mut R,
     pending: &mut Vec<u8>,
     count: usize,
 ) -> Result<Vec<u8>, String> {
     while pending.len() < count {
         let need = (count - pending.len()).clamp(256, 8192);
-        let buf = Vec::with_capacity(need);
-        let BufResult(res, chunk) = reader.read(buf).await;
+        let BufResult(res, chunk) = reader.read_bytes(need).await;
         match res {
             Ok(0) => return Err("unexpected EOF".to_string()),
             Ok(n) => pending.extend_from_slice(&chunk[..n]),
@@ -279,7 +280,7 @@ struct RawFrame {
     payload: Vec<u8>,
 }
 
-async fn read_frame<R: AsyncRead + Unpin>(
+async fn read_frame<R: WsRead>(
     reader: &mut R,
     pending: &mut Vec<u8>,
     expect_masked: bool,
@@ -375,10 +376,107 @@ fn push_event(
     }
 }
 
-/// Splits a full-duplex stream into independent read/write halves without `BiLock` contention.
+/// Single-threaded async reader abstraction supporting both `TcpStream` and `TlsStream`.
+pub trait WsRead: 'static {
+    fn read_bytes(
+        &mut self,
+        max_len: usize,
+    ) -> impl std::future::Future<Output = BufResult<usize, Vec<u8>>>;
+}
+
+/// Single-threaded async writer abstraction supporting both `TcpStream` and `TlsStream`.
+pub trait WsWrite: 'static {
+    fn write_all_bytes(
+        &mut self,
+        buf: Vec<u8>,
+    ) -> impl std::future::Future<Output = BufResult<(), Vec<u8>>>;
+    fn flush_ws(&mut self) -> impl std::future::Future<Output = io::Result<()>>;
+    fn shutdown_ws(&mut self) -> impl std::future::Future<Output = io::Result<()>>;
+}
+
+impl WsRead for compio::net::TcpStream {
+    async fn read_bytes(&mut self, max_len: usize) -> BufResult<usize, Vec<u8>> {
+        let buf = Vec::with_capacity(max_len);
+        self.read(buf).await
+    }
+}
+
+impl WsWrite for compio::net::TcpStream {
+    async fn write_all_bytes(&mut self, buf: Vec<u8>) -> BufResult<(), Vec<u8>> {
+        self.write_all(buf).await
+    }
+
+    async fn flush_ws(&mut self) -> io::Result<()> {
+        self.flush().await
+    }
+
+    async fn shutdown_ws(&mut self) -> io::Result<()> {
+        self.shutdown().await
+    }
+}
+
+/// Safe single-threaded reader half for `compio::tls::TlsStream<TcpStream>`.
+pub struct SharedTlsReader(Rc<RefCell<compio::tls::TlsStream<compio::net::TcpStream>>>);
+
+/// Safe single-threaded writer half for `compio::tls::TlsStream<TcpStream>`.
+pub struct SharedTlsWriter(Rc<RefCell<compio::tls::TlsStream<compio::net::TcpStream>>>);
+
+impl WsRead for SharedTlsReader {
+    async fn read_bytes(&mut self, max_len: usize) -> BufResult<usize, Vec<u8>> {
+        let mut buf = vec![0u8; max_len];
+        let res = poll_fn(|cx| {
+            let mut inner = self.0.borrow_mut();
+            futures_io::AsyncRead::poll_read(Pin::new(&mut *inner), cx, &mut buf)
+        })
+        .await;
+        // Match rustls/compio EOF handling when peers close without close_notify.
+        let res = match res {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
+            other => other,
+        };
+        BufResult(res, buf)
+    }
+}
+
+impl WsWrite for SharedTlsWriter {
+    async fn write_all_bytes(&mut self, buf: Vec<u8>) -> BufResult<(), Vec<u8>> {
+        let mut offset = 0;
+        while offset < buf.len() {
+            let res = poll_fn(|cx| {
+                let mut inner = self.0.borrow_mut();
+                futures_io::AsyncWrite::poll_write(Pin::new(&mut *inner), cx, &buf[offset..])
+            })
+            .await;
+            match res {
+                Ok(0) => return BufResult(Err(io::ErrorKind::WriteZero.into()), buf),
+                Ok(n) => offset += n,
+                Err(err) => return BufResult(Err(err), buf),
+            }
+        }
+        BufResult(Ok(()), buf)
+    }
+
+    async fn flush_ws(&mut self) -> io::Result<()> {
+        poll_fn(|cx| {
+            let mut inner = self.0.borrow_mut();
+            futures_io::AsyncWrite::poll_flush(Pin::new(&mut *inner), cx)
+        })
+        .await
+    }
+
+    async fn shutdown_ws(&mut self) -> io::Result<()> {
+        poll_fn(|cx| {
+            let mut inner = self.0.borrow_mut();
+            futures_io::AsyncWrite::poll_close(Pin::new(&mut *inner), cx)
+        })
+        .await
+    }
+}
+
+/// Splits a full-duplex stream into independent read/write halves for RFC 6455 driving.
 pub trait IntoWsHalves: Sized {
-    type Reader: AsyncRead + Unpin + 'static;
-    type Writer: AsyncWrite + Unpin + 'static;
+    type Reader: WsRead;
+    type Writer: WsWrite;
     fn into_ws_halves(self) -> Option<(Self::Reader, Self::Writer)>;
 }
 
@@ -393,11 +491,12 @@ impl IntoWsHalves for compio::net::TcpStream {
 }
 
 impl IntoWsHalves for compio::tls::TlsStream<compio::net::TcpStream> {
-    type Reader = compio::net::TcpStream;
-    type Writer = compio::net::TcpStream;
+    type Reader = SharedTlsReader;
+    type Writer = SharedTlsWriter;
 
     fn into_ws_halves(self) -> Option<(Self::Reader, Self::Writer)> {
-        None
+        let shared = Rc::new(RefCell::new(self));
+        Some((SharedTlsReader(Rc::clone(&shared)), SharedTlsWriter(shared)))
     }
 }
 
@@ -418,7 +517,7 @@ pub async fn drive_ws_connection<S: IntoWsHalves>(
             ws_id,
             WsEvent::Close {
                 code: 1002,
-                reason: "WebSocket over TLS is not yet supported".to_string(),
+                reason: "WebSocket stream cannot be split".to_string(),
                 was_clean: false,
             },
             true,
@@ -443,14 +542,14 @@ pub async fn drive_ws_connection<S: IntoWsHalves>(
                 writer_sender.mark_sent(cost);
                 break;
             };
-            let BufResult(res, _) = writer.write_all(frame).await;
-            let flushed = res.is_ok() && writer.flush().await.is_ok();
+            let BufResult(res, _) = writer.write_all_bytes(frame).await;
+            let flushed = res.is_ok() && writer.flush_ws().await.is_ok();
             writer_sender.mark_sent(cost);
             if !flushed {
                 break;
             }
             if is_close {
-                let _ = writer.shutdown().await;
+                let _ = writer.shutdown_ws().await;
                 break;
             }
         }
