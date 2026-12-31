@@ -1,0 +1,117 @@
+name: UTF-8 draft evidence
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  evidence:
+    if: github.head_ref == 'fix/text-decoder-conformance'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/candidate
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: isolated-web-api-evidence-v1
+      - name: Build baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/zia-base" "$BASE_SHA"
+          test "$(git -C "$RUNNER_TEMP/zia-base" rev-parse HEAD)" = "$BASE_SHA"
+          cargo build --manifest-path "$RUNNER_TEMP/zia-base/Cargo.toml" --target-dir "$RUNNER_TEMP/zia-baseline-target" --release --locked -p zia-cli
+          cp "$RUNNER_TEMP/zia-baseline-target/release/zia" "$RUNNER_TEMP/zia-baseline"
+      - name: Build candidate
+        id: candidate_build
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          cargo build --release --locked -p zia-cli
+          if cmp -s "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia"; then
+            echo "Baseline and candidate unexpectedly identical" >&2
+            exit 1
+          fi
+          {
+            printf 'baseline commit: %s\n' "$(git -C "$RUNNER_TEMP/zia-base" rev-parse HEAD)"
+            sha256sum "$RUNNER_TEMP/zia-baseline"
+            printf 'candidate commit: %s\n' "$HEAD_SHA"
+            sha256sum "$CARGO_TARGET_DIR/release/zia"
+          } | tee target/web-api-build-provenance.txt
+      - name: Same-runner comparison (raw samples, no automatic performance claim)
+        run: python3 scripts/web_api_compare.py decoder "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia"
+      - uses: actions/checkout@v4
+        with:
+          repository: web-platform-tests/wpt
+          ref: c2ded94c20d9e7b6fdba62966c3036960099d871
+          path: wpt-checkout
+          sparse-checkout: encoding
+      - name: Run pinned encoding subset on baseline (retain failures as evidence)
+        run: |
+          set +e
+          python3 scripts/run_wpt_encoding_subset.py --wpt wpt-checkout --binary "$RUNNER_TEMP/zia-baseline" --output target/wpt-baseline.json
+          result=$?
+          set -e
+          test "$result" -le 1
+          test -s target/wpt-baseline.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("target/wpt-baseline.json").read_text())
+          for path, entry in report["files"].items():
+              assert "error" not in entry, entry
+              print(path, [case["name"] for case in entry["cases"] if case["status"] != "pass"])
+          PY
+      - name: Run pinned encoding subset (one documented unsupported UTF-16 case)
+        run: |
+          set +e
+          python3 scripts/run_wpt_encoding_subset.py --wpt wpt-checkout --binary "$CARGO_TARGET_DIR/release/zia" --output target/wpt-web-api.json
+          result=$?
+          set -e
+          test "$result" -le 1
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("target/wpt-web-api.json").read_text())
+          failures = []
+          total = 0
+          for entry in report["files"].values():
+              assert "error" not in entry, entry
+              for case in entry["cases"]:
+                  total += 1
+                  if case["status"] != "pass":
+                      failures.append(case["name"])
+          assert total == 43, total
+          assert failures == ["Fatal flag: utf-16le - truncated code unit"], failures
+          print("42/43 passed; UTF-16 case explicitly unsupported")
+          PY
+      - name: Representative Hono loopback and UTF-8 stream workloads
+        if: ${{ !cancelled() && steps.candidate_build.outcome == 'success' }}
+        run: python3 scripts/web_api_application_evidence.py decoder "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia" --output target/web-api-application.json
+      - name: Compile and run test-only decoder boundary diagnostics
+        if: ${{ !cancelled() && steps.candidate_build.outcome == 'success' }}
+        run: |
+          cp crates/zia-ops/src/decoder_boundary_profile.rs "$RUNNER_TEMP/zia-base/crates/zia-ops/src/"
+          printf '\n#[cfg(test)]\nmod decoder_boundary_profile;\n' >> "$RUNNER_TEMP/zia-base/crates/zia-ops/src/lib.rs"
+          cargo test --manifest-path "$RUNNER_TEMP/zia-base/Cargo.toml" --target-dir "$RUNNER_TEMP/zia-baseline-target" --release --locked -p zia-ops --lib --no-run --message-format=json > target/decoder-baseline-test-build.jsonl
+          cargo test --release --locked -p zia-ops --lib --no-run --message-format=json > target/decoder-candidate-test-build.jsonl
+          python3 scripts/profile_decoder_boundary.py --baseline target/decoder-baseline-test-build.jsonl --candidate target/decoder-candidate-test-build.jsonl --output target/decoder-boundary-profile.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: decoder-draft-evidence
+          path: |
+            target/web-api-build-provenance.txt
+            target/web-api-comparison.json
+            target/web-api-application.json
+            target/wpt-web-api.json
+            target/wpt-baseline.json
+            target/decoder-boundary-profile.json

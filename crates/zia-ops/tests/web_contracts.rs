@@ -51,7 +51,6 @@ fn utf8_roundtrip() {
 }
 
 #[test]
-#[ignore = "known documented gap: run explicitly to measure streaming decode"]
 fn utf8_streaming_split_sequence() {
     contract(
         r#"
