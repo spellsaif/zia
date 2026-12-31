@@ -541,8 +541,82 @@
     },
   };
 
+  function cloneValue(value, seen) {
+    if (value === null || typeof value !== "object") {
+      return value;
+    }
+    if (seen.has(value)) {
+      return seen.get(value);
+    }
+    if (value instanceof CryptoKey) {
+      return value;
+    }
+    if (value instanceof Date) {
+      return new Date(value.getTime());
+    }
+    if (value instanceof RegExp) {
+      return new RegExp(value.source, value.flags);
+    }
+    if (value instanceof ArrayBuffer) {
+      const copy = value.slice(0);
+      seen.set(value, copy);
+      return copy;
+    }
+    if (ArrayBuffer.isView(value)) {
+      const bufCopy = cloneValue(value.buffer, seen);
+      let copy;
+      if (value instanceof DataView) {
+        copy = new DataView(bufCopy, value.byteOffset, value.byteLength);
+      } else {
+        const Ctor = value.constructor;
+        copy = new Ctor(bufCopy, value.byteOffset, value.length);
+      }
+      seen.set(value, copy);
+      return copy;
+    }
+    if (value instanceof Map) {
+      const copy = new Map();
+      seen.set(value, copy);
+      for (const [k, v] of value.entries()) {
+        copy.set(cloneValue(k, seen), cloneValue(v, seen));
+      }
+      return copy;
+    }
+    if (value instanceof Set) {
+      const copy = new Set();
+      seen.set(value, copy);
+      for (const v of value.values()) {
+        copy.add(cloneValue(v, seen));
+      }
+      return copy;
+    }
+    if (Array.isArray(value)) {
+      const copy = new Array(value.length);
+      seen.set(value, copy);
+      for (let i = 0; i < value.length; i++) {
+        if (i in value) {
+          copy[i] = cloneValue(value[i], seen);
+        }
+      }
+      return copy;
+    }
+    const copy = {};
+    seen.set(value, copy);
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      copy[k] = cloneValue(value[k], seen);
+    }
+    return copy;
+  }
+
+  function structuredClone(value) {
+    return cloneValue(value, new WeakMap());
+  }
+
   globalThis.btoa = btoa;
   globalThis.atob = atob;
+  globalThis.structuredClone = structuredClone;
   globalThis.performance = {
     now: () => nativePerfNow(),
   };

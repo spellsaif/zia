@@ -23,6 +23,31 @@ use zia_core::{
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
 const MAX_TIMER_DELAY_MS: f64 = u32::MAX as f64;
 
+macro_rules! eval_snap {
+    ($rt:expr, $name:literal) => {{
+        static SNAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".snap"));
+        const INDEX: zia_core::EmbeddedIndex =
+            include!(concat!(env!("OUT_DIR"), "/", $name, "_index.rs"));
+        $rt.eval_embedded_bootstrap(SNAP, INDEX).expect(concat!(
+            $name,
+            ".js bootstrap snapshot must execute cleanly"
+        ));
+    }};
+}
+
+macro_rules! eval_snap_value {
+    ($rt:expr, $name:literal) => {{
+        static SNAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".snap"));
+        const INDEX: zia_core::EmbeddedIndex =
+            include!(concat!(env!("OUT_DIR"), "/", $name, "_index.rs"));
+        $rt.eval_embedded_bootstrap_value(SNAP, INDEX)
+            .expect(concat!(
+                $name,
+                ".js bootstrap snapshot must execute cleanly"
+            ))
+    }};
+}
+
 /// Installs Phase 1–3 core globals (`console.*`, timers, `Zia.*`, Web HTTP, `Zia.serve`).
 pub fn install_core(rt: &mut Runtime) {
     rt.define_namespace(
@@ -47,27 +72,21 @@ pub fn install_core(rt: &mut Runtime) {
             ("stat", 1, zia_stat),
         ],
     );
-    rt.eval_bootstrap(include_str!("abort.js"))
-        .expect("abort.js bootstrap must execute cleanly");
-    rt.eval_bootstrap(include_str!("streams.js"))
-        .expect("streams.js bootstrap must execute cleanly");
-    rt.eval_bootstrap(include_str!("form_data.js"))
-        .expect("form_data.js bootstrap must execute cleanly");
+    eval_snap!(rt, "abort");
+    eval_snap!(rt, "streams");
+    eval_snap!(rt, "form_data");
     rt.define_global("__ziaUrlParse", 2, zia_url_parse);
     rt.define_global("__ziaUtf8Encode", 1, zia_utf8_encode);
     rt.define_global("__ziaUtf8Decode", 1, zia_utf8_decode);
     rt.define_global("__ziaHttpRequestHeaders", 1, zia_http_request_headers);
-    rt.eval_bootstrap(include_str!("web_http.js"))
-        .expect("web_http.js bootstrap must execute cleanly");
+    eval_snap!(rt, "web_http");
 
     rt.define_global("__ziaWsUpgrade", 2, zia_ws_upgrade);
     rt.define_global("__ziaWsConnect", 1, zia_ws_connect);
     rt.define_global("__ziaWsSendText", 2, zia_ws_send_text);
     rt.define_global("__ziaWsSendBinary", 2, zia_ws_send_binary);
     rt.define_global("__ziaWsClose", 3, zia_ws_close);
-    let ws_dispatcher = rt
-        .eval_bootstrap_value(include_str!("ws.js"))
-        .expect("ws.js bootstrap must execute cleanly");
+    let ws_dispatcher = eval_snap_value!(rt, "ws");
     rt.set_ws_dispatcher(ws_dispatcher);
 
     rt.define_global("__ziaHttpStart", 5, zia_http_start);
@@ -78,15 +97,12 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaHttpStreamChunk", 2, zia_http_stream_chunk);
     rt.define_global("__ziaHttpStreamClose", 1, zia_http_stream_close);
     rt.define_global("__ziaHttpStreamAbort", 1, zia_http_stream_abort);
-    let dispatcher = rt
-        .eval_bootstrap_value(include_str!("serve.js"))
-        .expect("serve.js bootstrap must execute cleanly");
+    let dispatcher = eval_snap_value!(rt, "serve");
     rt.set_http_dispatcher(dispatcher);
 
     rt.define_global("__ziaFetch", 4, zia_fetch);
     rt.define_global("__ziaFetchCancel", 1, zia_fetch_cancel);
-    rt.eval_bootstrap(include_str!("fetch.js"))
-        .expect("fetch.js bootstrap must execute cleanly");
+    eval_snap!(rt, "fetch");
 
     rt.define_global("__ziaWorkerInfo", 0, zia_worker_info);
     rt.define_global("__ziaKvGet", 1, zia_kv_get);
@@ -146,8 +162,7 @@ pub fn install_core(rt: &mut Runtime) {
     .expect("env bootstrap must execute cleanly");
 
     rt.define_global("__ziaRandomBytes", 1, zia_crypto_random_bytes);
-    rt.eval_bootstrap(include_str!("crypto.js"))
-        .expect("crypto.js bootstrap must execute cleanly");
+    eval_snap!(rt, "crypto");
 
     rt.define_global("__ziaPerfNow", 0, zia_performance_now);
     rt.define_global("__ziaSubtleDigest", 2, zia_subtle_digest);
@@ -157,8 +172,7 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaAsymImportKey", 5, zia_asym_import_key);
     rt.define_global("__ziaAsymSign", 7, zia_asym_sign);
     rt.define_global("__ziaAsymVerify", 6, zia_asym_verify);
-    rt.eval_bootstrap(include_str!("web_apis.js"))
-        .expect("web_apis.js bootstrap must execute cleanly");
+    eval_snap!(rt, "web_apis");
 }
 
 /// Phase 1 coercion: convert all JS arguments to plain Rust text before borrowing host state.

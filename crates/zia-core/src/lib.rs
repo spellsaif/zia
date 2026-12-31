@@ -13,7 +13,7 @@ pub use lumen::bytecode::Tier;
 pub use lumen::embed::{Ctx, NativeFn, OpState, Value};
 #[cfg(not(target_arch = "wasm32"))]
 pub use lumen::fastalloc::ClassAlloc;
-pub use lumen::{Completion, Engine, ParseError};
+pub use lumen::{Completion, EmbeddedIndex, Engine, ParseError};
 
 pub mod config;
 pub mod crypto;
@@ -651,6 +651,34 @@ impl Runtime {
     /// Evaluates internal runtime bootstrap JavaScript and returns its completion value.
     pub fn eval_bootstrap_value(&mut self, source: &str) -> Result<Value, RuntimeError> {
         match self.engine.eval_value(source) {
+            Err(parse_err) => Err(RuntimeError::Parse {
+                line: parse_err.line,
+                message: parse_err.message,
+            }),
+            Ok(Err(thrown)) => Err(RuntimeError::Thrown {
+                message: format_value_lossy(self.engine.ctx(), &thrown),
+            }),
+            Ok(Ok(value)) => Ok(value),
+        }
+    }
+
+    /// Evaluates a trusted build-time `lumen` AST snapshot without re-parsing source.
+    /// Unused function bodies stay deferred as views into the static blob under `Tier::Interp`.
+    pub fn eval_embedded_bootstrap(
+        &mut self,
+        bytes: &'static [u8],
+        index: EmbeddedIndex,
+    ) -> Result<(), RuntimeError> {
+        self.eval_embedded_bootstrap_value(bytes, index).map(|_| ())
+    }
+
+    /// Like [`Self::eval_embedded_bootstrap`], returning the script's completion JS [`Value`].
+    pub fn eval_embedded_bootstrap_value(
+        &mut self,
+        bytes: &'static [u8],
+        index: EmbeddedIndex,
+    ) -> Result<Value, RuntimeError> {
+        match self.engine.eval_embedded_snapshot_value(bytes, index) {
             Err(parse_err) => Err(RuntimeError::Parse {
                 line: parse_err.line,
                 message: parse_err.message,
