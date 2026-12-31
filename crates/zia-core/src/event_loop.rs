@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -233,7 +233,7 @@ pub enum AsyncCommand {
     },
     FetchHttp {
         id: PromiseId,
-        addr: SocketAddr,
+        addr: String,
         method: String,
         target: String,
         host_header: String,
@@ -244,7 +244,7 @@ pub enum AsyncCommand {
     },
     WsConnect {
         ws_id: WsId,
-        addr: SocketAddr,
+        addr: String,
         host_header: String,
         path: String,
         sender: Rc<WsSender>,
@@ -1005,7 +1005,7 @@ pub fn spawn_command(
                             return;
                         }
                     };
-                    let mut stream = match compio::net::TcpStream::connect(addr).await {
+                    let mut stream = match compio::net::TcpStream::connect(addr.as_str()).await {
                         Ok(s) => s,
                         Err(err) => {
                             let msg = format!("WebSocket connect to {addr} failed: {err}");
@@ -1172,7 +1172,7 @@ async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 async fn run_http_fetch(
-    addr: SocketAddr,
+    addr: String,
     method: &str,
     target: &str,
     host_header: &str,
@@ -1180,7 +1180,7 @@ async fn run_http_fetch(
     body: &[u8],
     tls: Option<(TlsConnector, String)>,
 ) -> Result<HostValue, String> {
-    let stream = compio::net::TcpStream::connect(addr)
+    let stream = compio::net::TcpStream::connect(addr.as_str())
         .await
         .map_err(|err| format!("fetch connect to {addr} failed: {err}"))?;
     let req_bytes = serialize_http_request(method, target, host_header, headers, body);
@@ -1417,7 +1417,7 @@ pub fn spawn_stat(ctx: &mut Ctx, id: PromiseId, path: PathBuf) {
 pub fn spawn_fetch_http(
     ctx: &mut Ctx,
     id: PromiseId,
-    addr: SocketAddr,
+    addr: impl ToString,
     method: String,
     target: String,
     host_header: String,
@@ -1437,7 +1437,7 @@ pub fn spawn_fetch_http(
     state.fetch_cancels.insert(id, Rc::clone(&cancel));
     state.queue_command(AsyncCommand::FetchHttp {
         id,
-        addr,
+        addr: addr.to_string(),
         method,
         target,
         host_header,
@@ -1484,7 +1484,7 @@ pub fn upgrade_http_to_ws(
 /// Queues an outbound `ws://` client handshake on the thread-local `compio` loop.
 pub fn connect_ws_client(
     ctx: &mut Ctx,
-    addr: SocketAddr,
+    addr: impl ToString,
     host_header: String,
     path: String,
 ) -> WsId {
@@ -1498,7 +1498,7 @@ pub fn connect_ws_client(
     state.ws_senders.insert(ws_id, Rc::clone(&sender));
     state.queue_command(AsyncCommand::WsConnect {
         ws_id,
-        addr,
+        addr: addr.to_string(),
         host_header,
         path,
         sender,
