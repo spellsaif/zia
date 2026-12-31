@@ -16,7 +16,9 @@ pub use lumen::embed::{Ctx, NativeFn, OpState, Value};
 /// Lumen reserves plane-16 code points for isolated UTF-16 surrogate units.
 pub fn engine_to_scalar_string(text: &str) -> std::borrow::Cow<'_, str> {
     if text.as_bytes().contains(&0xf4) {
-        std::borrow::Cow::Owned(String::from_utf16_lossy(&lumen::embed::string_utf16_units(text)))
+        std::borrow::Cow::Owned(String::from_utf16_lossy(&lumen::embed::string_utf16_units(
+            text,
+        )))
     } else {
         std::borrow::Cow::Borrowed(text)
     }
