@@ -1208,15 +1208,10 @@ async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     let resp = parse_http_response(&raw)?;
-    let header_fields = resp
-        .headers
-        .into_iter()
-        .map(|(k, v)| (k, HostValue::Str(v)))
-        .collect();
     Ok(HostValue::Object(vec![
         ("status".to_string(), HostValue::Num(resp.status as f64)),
         ("statusText".to_string(), HostValue::Str(resp.status_text)),
-        ("headers".to_string(), HostValue::Object(header_fields)),
+        ("headers".to_string(), HostValue::HeaderPairs(resp.headers)),
         ("body".to_string(), HostValue::Bytes(resp.body)),
     ]))
 }
@@ -1612,6 +1607,13 @@ pub fn host_value_to_js(ctx: &mut Ctx, value: HostValue) -> Result<Value, Value>
         HostValue::Num(n) => Ok(Value::Num(n)),
         HostValue::Str(s) => Ok(Value::Str(s.into())),
         HostValue::Bytes(bytes) => ctx.make_owned_uint8array(bytes),
+        HostValue::HeaderPairs(headers) => {
+            let mut pairs = Vec::with_capacity(headers.len());
+            for (name, value) in headers {
+                pairs.push(ctx.make_array(vec![Value::Str(name.into()), Value::Str(value.into())]));
+            }
+            Ok(ctx.make_array(pairs))
+        }
         HostValue::Object(fields) => {
             let obj = Value::Obj(ctx.new_object());
             for (key, field_val) in fields {

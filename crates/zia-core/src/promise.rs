@@ -16,6 +16,7 @@ pub enum HostValue {
     Num(f64),
     Str(String),
     Bytes(Vec<u8>),
+    HeaderPairs(Vec<(String, String)>),
     Object(Vec<(String, HostValue)>),
 }
 
