@@ -47,13 +47,20 @@ pub enum StreamChunk {
 pub struct HttpStreamBody {
     chunks: RefCell<VecDeque<StreamChunk>>,
     waker: RefCell<Option<Waker>>,
+    producer_waker: RefCell<Option<Waker>>,
     closed: Cell<bool>,
     cancelled: Cell<bool>,
 }
 
 impl HttpStreamBody {
+    pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
+
     pub fn push_chunk(&self, data: Vec<u8>) -> bool {
-        if self.closed.get() || self.cancelled.get() {
+        if self.closed.get()
+            || self.cancelled.get()
+            || data.len() > Self::MAX_CHUNK_BYTES
+            || !self.chunks.borrow().is_empty()
+        {
             return false;
         }
         self.chunks.borrow_mut().push_back(StreamChunk::Data(data));
@@ -63,11 +70,30 @@ impl HttpStreamBody {
         true
     }
 
+    /// Wait for the consumer to take the previous chunk before accepting another.
+    async fn push_chunk_wait(&self, data: Vec<u8>) -> bool {
+        let mut data = Some(data);
+        poll_fn(|cx| {
+            if self.closed.get() || self.cancelled.get() {
+                return Poll::Ready(false);
+            }
+            if self.chunks.borrow().is_empty() {
+                return Poll::Ready(self.push_chunk(data.take().expect("chunk present")));
+            }
+            *self.producer_waker.borrow_mut() = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
     pub fn close(&self) {
         if self.closed.replace(true) || self.cancelled.get() {
             return;
         }
         self.chunks.borrow_mut().push_back(StreamChunk::Close);
+        if let Some(waker) = self.producer_waker.borrow_mut().take() {
+            waker.wake();
+        }
         if let Some(waker) = self.waker.borrow_mut().take() {
             waker.wake();
         }
@@ -78,7 +104,11 @@ impl HttpStreamBody {
             return;
         }
         self.closed.set(true);
+        self.chunks.borrow_mut().clear();
         self.chunks.borrow_mut().push_back(StreamChunk::Abort);
+        if let Some(waker) = self.producer_waker.borrow_mut().take() {
+            waker.wake();
+        }
         if let Some(waker) = self.waker.borrow_mut().take() {
             waker.wake();
         }
@@ -90,7 +120,11 @@ impl HttpStreamBody {
 
     pub async fn next_chunk(&self) -> StreamChunk {
         poll_fn(|cx| {
-            if let Some(chunk) = self.chunks.borrow_mut().pop_front() {
+            let chunk = self.chunks.borrow_mut().pop_front();
+            if let Some(chunk) = chunk {
+                if let Some(waker) = self.producer_waker.borrow_mut().take() {
+                    waker.wake();
+                }
                 Poll::Ready(chunk)
             } else if self.cancelled.get() {
                 Poll::Ready(StreamChunk::Abort)
@@ -206,6 +240,11 @@ pub enum AsyncCommand {
         id: PromiseId,
         duration: Duration,
         outcome: Result<HostValue, String>,
+    },
+    SendHttpChunk {
+        id: PromiseId,
+        body: Rc<HttpStreamBody>,
+        chunk: Vec<u8>,
     },
     ReadFile {
         id: PromiseId,
@@ -818,6 +857,17 @@ pub fn spawn_command(
                 })
                 .detach();
         }
+        AsyncCommand::SendHttpChunk { id, body, chunk } => {
+            io_rt
+                .spawn(async move {
+                    let accepted = body.push_chunk_wait(chunk).await;
+                    queue.push(CompletionEvent::SettlePromise {
+                        id,
+                        outcome: Ok(HostValue::Bool(accepted)),
+                    });
+                })
+                .detach();
+        }
         AsyncCommand::ReadFile { id, path } => {
             io_rt
                 .spawn(async move {
@@ -1280,23 +1330,34 @@ pub fn reply_http_stream_start(
     true
 }
 
-/// Pushes a body chunk onto an active streaming HTTP response.
-/// Returns `false` if the stream was already closed or cancelled by the client.
-pub fn reply_http_stream_chunk(ctx: &mut Ctx, request_id: HttpRequestId, chunk: Vec<u8>) -> bool {
+/// Queues a single bounded chunk and resolves when native capacity becomes available.
+pub fn reply_http_stream_chunk(
+    ctx: &mut Ctx,
+    request_id: HttpRequestId,
+    chunk: Vec<u8>,
+) -> Result<Value, Value> {
     let Some(body) = ctx
         .op_state()
         .get::<EventLoopState>()
         .and_then(|s| s.active_streams.get(&request_id).cloned())
     else {
-        return false;
+        return Ok(Value::Bool(false));
     };
     if body.is_cancelled() {
         if let Some(s) = ctx.op_state().get_mut::<EventLoopState>() {
             s.active_streams.remove(&request_id);
         }
-        return false;
+        return Ok(Value::Bool(false));
     }
-    body.push_chunk(chunk)
+    if chunk.len() > HttpStreamBody::MAX_CHUNK_BYTES {
+        return Err(ctx.make_error("RangeError", "HTTP stream chunk exceeds native capacity"));
+    }
+    let (id, promise) = create_deferred(ctx)?;
+    ctx.op_state()
+        .get_mut::<EventLoopState>()
+        .expect("EventLoopState must be installed in Runtime")
+        .queue_command(AsyncCommand::SendHttpChunk { id, body, chunk });
+    Ok(promise)
 }
 
 /// Cleanly ends an active streaming HTTP response.
