@@ -27,7 +27,10 @@ const decoder = new TextDecoder();
 const payload = "Zia 日本語 😀 café ".repeat(220);
 let entered, finished;
 app.post("/echo", async c => {
-  const body = JSON.parse(decoder.decode(await c.req.raw.arrayBuffer()));
+  // Use the shared baseline/candidate input contract for the timed workload.
+  // ArrayBuffer compatibility is evaluated separately by the pinned decoder WPT.
+  const bytes = new Uint8Array(await c.req.raw.arrayBuffer());
+  const body = JSON.parse(decoder.decode(bytes));
   return c.json({id: body.id, text: body.text});
 });
 app.get("/delayed", async c => {
