@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use zia_core::{
-    asym_sign, asym_verify, bind_reuseport_listener, cancel_fetch, cancel_timer, close_http_server,
-    connect_ws_client, create_deferred, digest_bytes, fill_random_bytes, generate_asym_key,
-    hmac_sign, hmac_verify, import_asym_key, load_tls_acceptor_from_paths, normalize_tls_domain,
+    aes_gcm_decrypt, aes_gcm_encrypt, asym_sign, asym_verify, bind_reuseport_listener,
+    cancel_fetch, cancel_timer, close_http_server, connect_ws_client, create_deferred,
+    digest_bytes, fill_random_bytes, generate_asym_key, hkdf_derive_bits, hmac_sign, hmac_verify,
+    import_asym_key, load_tls_acceptor_from_paths, normalize_tls_domain, pbkdf2_derive_bits,
     reply_http_request, reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
     reply_http_stream_start, schedule_timer, spawn_fetch_http, spawn_read_file,
     spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
@@ -173,6 +174,10 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaAsymImportKey", 5, zia_asym_import_key);
     rt.define_global("__ziaAsymSign", 7, zia_asym_sign);
     rt.define_global("__ziaAsymVerify", 6, zia_asym_verify);
+    rt.define_global("__ziaAesGcmEncrypt", 4, zia_aes_gcm_encrypt);
+    rt.define_global("__ziaAesGcmDecrypt", 4, zia_aes_gcm_decrypt);
+    rt.define_global("__ziaHkdfDeriveBits", 5, zia_hkdf_derive_bits);
+    rt.define_global("__ziaPbkdf2DeriveBits", 5, zia_pbkdf2_derive_bits);
     eval_snap!(rt, "web_apis");
 }
 
@@ -1130,6 +1135,63 @@ fn zia_asym_verify(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
     let ok = asym_verify(&alg, &curve, &hash, &pub_raw, &sig, &data)
         .map_err(|msg| ctx.make_error("Error", msg))?;
     Ok(Value::Bool(ok))
+}
+
+fn zia_aes_gcm_encrypt(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let key = extract_view_bytes(ctx, args.first(), "crypto.subtle.encrypt")?;
+    let iv = extract_view_bytes(ctx, args.get(1), "crypto.subtle.encrypt")?;
+    let aad = extract_view_bytes(ctx, args.get(2), "crypto.subtle.encrypt")?;
+    let data = extract_view_bytes(ctx, args.get(3), "crypto.subtle.encrypt")?;
+    let out = aes_gcm_encrypt(&key, &iv, &aad, &data)
+        .map_err(|msg| ctx.make_error("OperationError", msg))?;
+    ctx.make_uint8array_fast(&out)
+}
+
+fn zia_aes_gcm_decrypt(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let key = extract_view_bytes(ctx, args.first(), "crypto.subtle.decrypt")?;
+    let iv = extract_view_bytes(ctx, args.get(1), "crypto.subtle.decrypt")?;
+    let aad = extract_view_bytes(ctx, args.get(2), "crypto.subtle.decrypt")?;
+    let data = extract_view_bytes(ctx, args.get(3), "crypto.subtle.decrypt")?;
+    let out = aes_gcm_decrypt(&key, &iv, &aad, &data)
+        .map_err(|msg| ctx.make_error("OperationError", msg))?;
+    ctx.make_uint8array_fast(&out)
+}
+
+fn zia_hkdf_derive_bits(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let hash = ctx
+        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
+        .to_string();
+    let ikm = extract_view_bytes(ctx, args.get(1), "crypto.subtle.deriveBits")?;
+    let salt = extract_view_bytes(ctx, args.get(2), "crypto.subtle.deriveBits")?;
+    let info = extract_view_bytes(ctx, args.get(3), "crypto.subtle.deriveBits")?;
+    let out_len_f = ctx.coerce_number(args.get(4).unwrap_or(&Value::Num(0.0)))?;
+    if !out_len_f.is_finite() || out_len_f < 0.0 || out_len_f.fract() != 0.0 {
+        return Err(ctx.make_error("OperationError", "Invalid HKDF derived length"));
+    }
+    let out_len = out_len_f as usize;
+    let out = hkdf_derive_bits(&hash, &ikm, &salt, &info, out_len)
+        .map_err(|msg| ctx.make_error("OperationError", msg))?;
+    ctx.make_uint8array_fast(&out)
+}
+
+fn zia_pbkdf2_derive_bits(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let hash = ctx
+        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
+        .to_string();
+    let password = extract_view_bytes(ctx, args.get(1), "crypto.subtle.deriveBits")?;
+    let salt = extract_view_bytes(ctx, args.get(2), "crypto.subtle.deriveBits")?;
+    let iters_f = ctx.coerce_number(args.get(3).unwrap_or(&Value::Num(0.0)))?;
+    if !iters_f.is_finite() || iters_f < 1.0 || iters_f > u32::MAX as f64 || iters_f.fract() != 0.0
+    {
+        return Err(ctx.make_error("OperationError", "Invalid PBKDF2 iterations"));
+    }
+    let out_len_f = ctx.coerce_number(args.get(4).unwrap_or(&Value::Num(0.0)))?;
+    if !out_len_f.is_finite() || out_len_f < 0.0 || out_len_f.fract() != 0.0 {
+        return Err(ctx.make_error("OperationError", "Invalid PBKDF2 derived length"));
+    }
+    let out = pbkdf2_derive_bits(&hash, &password, &salt, iters_f as u32, out_len_f as usize)
+        .map_err(|msg| ctx.make_error("OperationError", msg))?;
+    ctx.make_uint8array_fast(&out)
 }
 
 fn zia_ws_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {

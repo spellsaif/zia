@@ -50,7 +50,10 @@ pub mod tls;
 pub mod ws;
 
 pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig};
-pub use crypto::{asym_sign, asym_verify, generate_asym_key, import_asym_key, AsymKeyMaterial};
+pub use crypto::{
+    aes_gcm_decrypt, aes_gcm_encrypt, asym_sign, asym_verify, generate_asym_key, hkdf_derive_bits,
+    import_asym_key, pbkdf2_derive_bits, AsymKeyMaterial,
+};
 pub use event_loop::{
     cancel_fetch, cancel_timer, close_http_server, connect_ws_client, create_deferred,
     reply_http_request, reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
