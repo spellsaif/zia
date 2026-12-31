@@ -1,0 +1,49 @@
+name: Stream validation comparison
+on:
+  pull_request:
+    paths:
+      - 'scripts/bench_stream_comparison.py'
+      - '.github/workflows/stream-validation.yml'
+      - 'crates/zia-core/src/event_loop.rs'
+      - 'crates/zia-core/src/h2_server.rs'
+      - 'crates/zia-ops/src/serve.js'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.event.pull_request.number == 39
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record revisions and toolchain
+        run: |
+          git -C candidate rev-parse HEAD
+          git -C baseline rev-parse HEAD
+          rustc --version
+          uname -a
+      - name: Build baseline
+        working-directory: baseline
+        run: cargo build --locked --release -p zia-cli
+      - name: Build candidate
+        working-directory: candidate
+        run: cargo build --locked --release -p zia-cli
+      - name: Compare finite loopback streams
+        run: |
+          python3 candidate/scripts/bench_stream_comparison.py \
+            --baseline baseline/target/release/zia \
+            --candidate candidate/target/release/zia \
+            --repeats 5 --output stream-comparison.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stream-comparison
+          path: stream-comparison.json
