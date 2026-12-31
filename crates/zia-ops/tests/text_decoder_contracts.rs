@@ -41,7 +41,7 @@ fn utf8_decoder_contracts() {
         eq(threw, true);
         eq(fatal.decode(new Uint8Array([65])), "A");
         threw = false;
-        try { new TextDecoder("utf-16le"); } catch (error) { threw = error instanceof RangeError; }
+        try { new TextDecoder("shift_jis"); } catch (error) { threw = error instanceof RangeError; }
         eq(threw, true);
         const stream = new TextDecoderStream("utf-8", {fatal:true, ignoreBOM:true});
         eq(stream.fatal, true);
@@ -105,6 +105,52 @@ fn utf8_view_and_stream_state_contract() {
             return false;
         }};
         eq(d.decode(new Uint8Array([0xa9]), opts), "é");
+        "#,
+    );
+}
+
+#[test]
+fn utf16_decoder_contracts() {
+    contract(
+        r#"
+        const eq = (a, b) => { if (a !== b) throw new Error("utf16 mismatch: " + JSON.stringify(a) + " !== " + JSON.stringify(b)); };
+        const le = new TextDecoder("utf-16le");
+        const leAlias = new TextDecoder("utf-16");
+        const be = new TextDecoder("utf-16be");
+        eq(le.encoding, "utf-16le");
+        eq(leAlias.encoding, "utf-16le");
+        eq(be.encoding, "utf-16be");
+
+        // BOM stripping and ignoreBOM.
+        const bomLe = new Uint8Array([0xff, 0xfe, 0x41, 0x00, 0x42, 0x00]);
+        eq(le.decode(bomLe), "AB");
+        eq(new TextDecoder("utf-16le", { ignoreBOM: true }).decode(bomLe), "\uFEFFAB");
+        const bomBe = new Uint8Array([0xfe, 0xff, 0x00, 0x41, 0x00, 0x42]);
+        eq(be.decode(bomBe), "AB");
+
+        // Surrogate pair (U+1F600 😀 = D83D DE00).
+        const emojiLe = new Uint8Array([0x3d, 0xd8, 0x00, 0xde]);
+        eq(le.decode(emojiLe), "\uD83D\uDE00");
+        const emojiBe = new Uint8Array([0xd8, 0x3d, 0xde, 0x00]);
+        eq(be.decode(emojiBe), "\uD83D\uDE00");
+
+        // Streaming split across both odd byte and surrogate pair boundary.
+        eq(le.decode(emojiLe.subarray(0, 1), { stream: true }), "");
+        eq(le.decode(emojiLe.subarray(1, 2), { stream: true }), "");
+        eq(le.decode(emojiLe.subarray(2, 3), { stream: true }), "");
+        eq(le.decode(emojiLe.subarray(3, 4)), "\uD83D\uDE00");
+
+        // Replacement mode on lone surrogate and trailing odd byte.
+        eq(le.decode(new Uint8Array([0x00, 0xd8])), "\uFFFD");
+        eq(le.decode(new Uint8Array([0x41, 0x00, 0x42])), "A\uFFFD");
+
+        // Fatal mode throws TypeError on lone surrogate or odd trailing byte.
+        const fatal = new TextDecoder("utf-16le", { fatal: true });
+        for (const bad of [new Uint8Array([0x00, 0xd8]), new Uint8Array([0x41])]) {
+            let threw = false;
+            try { fatal.decode(bad); } catch (e) { threw = e instanceof TypeError; }
+            eq(threw, true);
+        }
         "#,
     );
 }

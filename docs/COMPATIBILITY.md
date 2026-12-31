@@ -25,7 +25,7 @@ Installed in an isolated temp project and executed with `target/release/zia run`
 ## Currently Implemented Web Standards
 
 - `URL`, `URLSearchParams`, `Headers` (incl. `getSetCookie()`), `Request`, `Response` (incl. `.blob()`, `.formData()`), `fetch()` (`http://` & `https://`, streaming pull-based `ReadableStream` response bodies with mid-stream `AbortSignal` support)
-- `TextEncoder`, `TextDecoder`, `atob`, `btoa`, `performance.now()`, `structuredClone`
+- `TextEncoder`, `TextDecoder` (`UTF-8`, `UTF-16LE`, `UTF-16BE`), `atob`, `btoa`, `performance.now()`, `structuredClone`
 - `AbortController`, `AbortSignal`, `DOMException` (with in-flight `fetch()` cancellation); `Event`, `EventTarget`, `CustomEvent` (standalone targets, no DOM tree)
 - `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoderStream`, `TextDecoderStream` (plus chunked HTTP/1.1 & native HTTP/2 streaming in `Zia.serve`)
 - `Blob`, `File`, `FormData` (RFC 7578 `multipart/form-data` & `application/x-www-form-urlencoded`; in-memory `FormData` parsing is bounded to `16 MiB` / `1024` parts, distinct from the `10 MiB` HTTP transport body limit in `zia-core`)
@@ -35,6 +35,6 @@ Installed in an isolated temp project and executed with `target/release/zia run`
 ## Known Gaps / Post-`v0.1.0`
 
 - Browser DOM event propagation and global error-event reporting are not implemented.
-- `TextDecoder` supports UTF-8 labels only; legacy encodings and UTF-16 decoding are not implemented.
+- `TextDecoder` supports `UTF-8`, `UTF-16LE`, and `UTF-16BE`; legacy encodings (e.g. Shift_JIS, Windows-1252) are not implemented.
 - `crypto.subtle` `RSA` and `AES-192-GCM`
 - `new Worker` (blocked on upstream `lumen` lacking an execution interrupt/cancel hook)
