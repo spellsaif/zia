@@ -1195,3 +1195,6 @@ fn zia_ws_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         .to_string();
     Ok(Value::Bool(ws_close(ctx, ws_id, code, reason)))
 }
+
+#[cfg(test)]
+mod decoder_boundary_profile;
