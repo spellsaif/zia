@@ -38,6 +38,7 @@
   // This runtime has no DOM tree: dispatch is at the target only.
   const events = new WeakMap();
   const targets = new WeakMap();
+  // A signal with no internal subscriptions needs no Set allocation.
   const abortAlgorithms = new WeakMap();
 
   function eventState(event) {
@@ -68,13 +69,13 @@
   }
 
   class Event {
-    constructor(type, options = {}) {
+    constructor(type, options) {
       if (arguments.length === 0) throw new TypeError("Event requires a type");
       const name = eventType(type);
       events.set(this, {
-        type: name, bubbles: Boolean(options && options.bubbles),
-        cancelable: Boolean(options && options.cancelable),
-        composed: Boolean(options && options.composed),
+        type: name, bubbles: !!(options && options.bubbles),
+        cancelable: !!(options && options.cancelable),
+        composed: !!(options && options.composed),
         timeStamp: globalThis.performance ? globalThis.performance.now() : 0,
         target: null, currentTarget: null, dispatching: false, trusted: false,
         stopped: false, immediate: false, passive: false, canceled: false,
@@ -148,11 +149,15 @@
   // Abort algorithms are separate from public listeners: dispatchEvent() and
   // stopImmediatePropagation() must not control native operation cancellation.
   function subscribeAbort(signal, callback) {
-    const algorithms = abortAlgorithms.get(signal);
-    if (!algorithms) throw new TypeError("Expected AbortSignal");
+    let algorithms = abortAlgorithms.get(signal);
+    if (algorithms === undefined) throw new TypeError("Expected AbortSignal");
     if (signal.aborted) {
       callback();
       return () => {};
+    }
+    if (algorithms === null) {
+      algorithms = new Set();
+      abortAlgorithms.set(signal, algorithms);
     }
     algorithms.add(callback);
     return () => algorithms.delete(callback);
@@ -161,8 +166,11 @@
   function removeEntry(list, entry) {
     if (entry.removed) return;
     entry.removed = true;
-    const index = list.indexOf(entry);
-    if (index !== -1) list.splice(index, 1);
+    if (list.length === 1 && list[0] === entry) list.length = 0;
+    else {
+      const index = list.indexOf(entry);
+      if (index !== -1) list.splice(index, 1);
+    }
     if (entry.unsubscribe) {
       entry.unsubscribe();
       entry.unsubscribe = null;
@@ -178,16 +186,18 @@
       if (callback === null || callback === undefined) return;
       if (typeof callback !== "function" && typeof callback !== "object")
         throw new TypeError("Invalid listener");
-      const capture = captureOption(options);
       const dict = options !== null && typeof options === "object";
-      const once = dict && Boolean(options.once);
-      const passive = dict && Boolean(options.passive);
+      const capture = dict ? !!options.capture : !!options;
+      const once = dict && !!options.once;
+      const passive = dict && !!options.passive;
       const signal = dict ? options.signal : undefined;
       if (signal !== undefined && !abortAlgorithms.has(signal))
         throw new TypeError("Expected AbortSignal");
       if (signal && signal.aborted) return;
-      if (list.some(entry => entry.type === type && entry.callback === callback &&
-                             entry.capture === capture)) return;
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i];
+        if (entry.type === type && entry.callback === callback && entry.capture === capture) return;
+      }
       const entry = { type, callback, capture, once, passive, removed: false, unsubscribe: null };
       list.push(entry);
       if (signal) entry.unsubscribe = subscribeAbort(signal, () => removeEntry(list, entry));
@@ -197,54 +207,73 @@
       if (arguments.length < 2) throw new TypeError("Listener required");
       type = eventType(type);
       const capture = captureOption(options);
-      const entry = list.find(item => item.type === type && item.callback === callback &&
-                                    item.capture === capture);
-      if (entry) removeEntry(list, entry);
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i];
+        if (entry.type === type && entry.callback === callback && entry.capture === capture) {
+          removeEntry(list, entry);
+          return;
+        }
+      }
     }
     dispatchEvent(event) { return dispatch(this, event, false); }
   }
 
-  function dispatch(target, event, trusted) {
-      const list = listeners(target);
-      const state = eventState(event);
-      if (state.dispatching) throw new DOMException("Event is already dispatching", "InvalidStateError");
-      state.dispatching = true;
-      state.trusted = trusted;
-      state.target = target;
-      state.currentTarget = target;
-      try {
-        for (const capture of [true, false]) {
-          if (state.stopped) break;
+  function invokeListener(target, event, state, list, entry) {
+    if (entry.once) removeEntry(list, entry);
+    state.passive = entry.passive;
+    try {
+      if (typeof entry.callback === "function") entry.callback.call(target, event);
+      else entry.callback.handleEvent(event);
+    } catch (error) {
+      reportListenerError(error);
+    } finally {
+      state.passive = false;
+    }
+  }
+
+  function dispatch(target, event, trusted, list = listeners(target)) {
+    const state = eventState(event);
+    if (state.dispatching) throw new DOMException("Event is already dispatching", "InvalidStateError");
+    state.dispatching = true;
+    state.trusted = trusted;
+    state.target = target;
+    state.currentTarget = target;
+    try {
+      // The common single non-capture listener has no earlier capture phase
+      // and no remaining listeners to snapshot. Additions during this call
+      // must not be dispatched in the same phase.
+      if (!state.stopped && list.length === 1 && !list[0].capture) {
+        const entry = list[0];
+        if (!entry.removed && entry.type === state.type) {
+          invokeListener(target, event, state, list, entry);
+        }
+      } else {
+        for (let phase = 0; phase < 2; phase++) {
+          if (state.stopped || list.length === 0) break;
+          const capture = phase === 0;
           const snapshot = list.slice();
-          for (const entry of snapshot) {
+          for (let i = 0; i < snapshot.length; i++) {
             if (state.immediate) break;
+            const entry = snapshot[i];
             if (entry.removed || entry.type !== state.type || entry.capture !== capture) continue;
-            if (entry.once) removeEntry(list, entry);
-            state.passive = entry.passive;
-            try {
-              if (typeof entry.callback === "function") entry.callback.call(target, event);
-              else entry.callback.handleEvent(event);
-            } catch (error) {
-              reportListenerError(error);
-            } finally {
-              state.passive = false;
-            }
+            invokeListener(target, event, state, list, entry);
           }
         }
-      } finally {
-        state.currentTarget = null;
-        state.dispatching = false;
-        state.stopped = false;
-        state.immediate = false;
       }
-      return !state.canceled;
+    } finally {
+      state.currentTarget = null;
+      state.dispatching = false;
+      state.stopped = false;
+      state.immediate = false;
+    }
+    return !state.canceled;
   }
 
   class AbortSignal extends EventTarget {
     constructor(token) {
       if (token !== INTERNAL_ABORT) throw new TypeError("Illegal constructor");
       super();
-      abortAlgorithms.set(this, new Set());
+      abortAlgorithms.set(this, null);
       this._aborted = false;
       this._reason = undefined;
       this._onabort = null;
@@ -283,12 +312,16 @@
       this._reason = reason !== undefined
         ? reason : new DOMException("The operation was aborted.", "AbortError");
       const algorithms = abortAlgorithms.get(this);
-      const pending = Array.from(algorithms);
-      algorithms.clear();
-      for (const algorithm of pending) {
-        try { algorithm(); } catch (error) { reportListenerError(error); }
+      if (algorithms !== null) {
+        abortAlgorithms.set(this, null);
+        const pending = Array.from(algorithms);
+        algorithms.clear();
+        for (const algorithm of pending) {
+          try { algorithm(); } catch (error) { reportListenerError(error); }
+        }
       }
-      dispatch(this, new Event("abort"), true);
+      const list = listeners(this);
+      if (list.length !== 0) dispatch(this, new Event("abort"), true, list);
     }
 
     static abort(reason) {
