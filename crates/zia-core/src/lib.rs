@@ -731,6 +731,14 @@ impl Runtime {
         loop_active || promises_active
     }
 
+    fn has_ws(&mut self) -> bool {
+        self.engine
+            .ctx()
+            .op_state()
+            .get::<EventLoopState>()
+            .is_some_and(EventLoopState::has_ws)
+    }
+
     fn ensure_io_runtime(&mut self) -> Result<&compio::runtime::Runtime, RuntimeError> {
         if self.io_runtime.is_none() {
             let rt = compio::runtime::Runtime::new().map_err(|err| RuntimeError::Thrown {
@@ -767,7 +775,8 @@ impl Runtime {
         let mut drain_deadline: Option<Instant> = None;
 
         while self.has_live_work()
-            || (drain_deadline.is_some() && self.completions.active_requests() > 0)
+            || (drain_deadline.is_some()
+                && (self.completions.active_requests() > 0 || self.has_ws()))
         {
             // Allow timers/fetch scheduled by in-flight handlers during drain to run.
             self.flush_commands()?;
@@ -779,9 +788,7 @@ impl Runtime {
                     let io_rt = self.ensure_io_runtime()?;
                     io_rt
                         .spawn(async move {
-                            while !sig.is_requested() {
-                                compio::time::sleep(Duration::from_millis(15)).await;
-                            }
+                            sig.wait().await;
                             queue.push_stream_event(CompletionEvent::ShutdownRequested);
                         })
                         .detach();
@@ -789,10 +796,10 @@ impl Runtime {
             }
 
             // A command may have been cancelled or no task was scheduled to settle a Promise.
-            if (!self.has_live_work()
-                && !(drain_deadline.is_some() && self.completions.active_requests() > 0))
-                || (!self.completions.has_in_flight_or_ready()
-                    && !(drain_deadline.is_some() && self.completions.active_requests() > 0))
+            let draining_work = drain_deadline.is_some()
+                && (self.completions.active_requests() > 0 || self.has_ws());
+            if (!self.has_live_work() && !draining_work)
+                || (!self.completions.has_in_flight_or_ready() && !draining_work)
             {
                 break;
             }
@@ -810,22 +817,38 @@ impl Runtime {
                 CompletionEvent::ShutdownRequested => {
                     if drain_deadline.is_none() {
                         self.completions.set_draining(true);
-                        if let Some(state) =
+                        let ws_closing = if let Some(state) =
                             self.engine.ctx().op_state().get_mut::<EventLoopState>()
                         {
                             state.close_all_servers();
-                        }
+                            state.close_all_ws()
+                        } else {
+                            false
+                        };
                         let deadline = Instant::now() + self.shutdown_timeout;
                         drain_deadline = Some(deadline);
-                        if self.completions.active_requests() == 0 {
+                        let active_reqs = self.completions.active_requests();
+                        if active_reqs == 0 && !ws_closing {
                             break;
                         }
                         let queue = Rc::clone(&self.completions);
+                        let drain_timeout = self.shutdown_timeout;
                         let io_rt = self.ensure_io_runtime()?;
                         io_rt
                             .spawn(async move {
-                                while queue.active_requests() > 0 && Instant::now() < deadline {
-                                    compio::time::sleep(Duration::from_millis(15)).await;
+                                if active_reqs > 0 {
+                                    let _ = compio::time::timeout(
+                                        drain_timeout,
+                                        queue.wait_until_drained(),
+                                    )
+                                    .await;
+                                }
+                                if ws_closing {
+                                    let remaining =
+                                        deadline.saturating_duration_since(Instant::now());
+                                    if !remaining.is_zero() {
+                                        compio::time::sleep(remaining).await;
+                                    }
                                 }
                                 queue.push_stream_event(CompletionEvent::DrainComplete);
                             })
@@ -843,7 +866,9 @@ impl Runtime {
 
             self.drain_microtasks_and_check_rejections()?;
             if let Some(deadline) = drain_deadline {
-                if self.completions.active_requests() == 0 || Instant::now() >= deadline {
+                if (self.completions.active_requests() == 0 && !self.has_ws())
+                    || Instant::now() >= deadline
+                {
                     break;
                 }
             }
@@ -1048,9 +1073,15 @@ impl Runtime {
                         Value::Bool(was_clean),
                     ],
                 };
-                let _ = self
+                if let Err(thrown) = self
                     .engine
-                    .call_function(&dispatcher, Value::Undefined, &args);
+                    .call_function(&dispatcher, Value::Undefined, &args)
+                {
+                    let msg = format_value_lossy(self.engine.ctx(), &thrown);
+                    if let Some(console) = self.engine.ctx().op_state().get_mut::<ConsoleState>() {
+                        console.write_stderr(&format!("Uncaught WebSocket error: {msg}"));
+                    }
+                }
             }
             CompletionEvent::ReleaseHttpStream { request_id } => {
                 if let Some(state) = self.engine.ctx().op_state().get_mut::<EventLoopState>() {

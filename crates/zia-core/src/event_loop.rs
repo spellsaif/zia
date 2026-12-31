@@ -408,11 +408,18 @@ pub enum CompletionEvent {
 /// RAII guard tracking an in-flight HTTP request until its response finishes flushing.
 pub struct ActiveRequestGuard {
     counter: Rc<Cell<usize>>,
+    drain_waker: Rc<RefCell<Option<Waker>>>,
 }
 
 impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
-        self.counter.set(self.counter.get().saturating_sub(1));
+        let next = self.counter.get().saturating_sub(1);
+        self.counter.set(next);
+        if next == 0 {
+            if let Some(waker) = self.drain_waker.borrow_mut().take() {
+                waker.wake();
+            }
+        }
     }
 }
 
@@ -423,6 +430,9 @@ pub struct CompletionQueue {
     waker: RefCell<Option<Waker>>,
     in_flight: Cell<usize>,
     active_requests: Rc<Cell<usize>>,
+    drain_waker: Rc<RefCell<Option<Waker>>>,
+    next_drain_waiter_id: Cell<u64>,
+    drain_start_wakers: RefCell<HashMap<u64, Waker>>,
     draining: Cell<bool>,
 }
 
@@ -439,6 +449,7 @@ impl CompletionQueue {
         self.active_requests.set(self.active_requests.get() + 1);
         ActiveRequestGuard {
             counter: Rc::clone(&self.active_requests),
+            drain_waker: Rc::clone(&self.drain_waker),
         }
     }
 
@@ -448,10 +459,54 @@ impl CompletionQueue {
 
     pub fn set_draining(&self, draining: bool) {
         self.draining.set(draining);
+        if draining {
+            let wakers = std::mem::take(&mut *self.drain_start_wakers.borrow_mut());
+            for (_, waker) in wakers {
+                waker.wake();
+            }
+        }
     }
 
     pub fn is_draining(&self) -> bool {
         self.draining.get()
+    }
+
+    pub async fn wait_until_drained(&self) {
+        poll_fn(|cx| {
+            if self.active_requests.get() == 0 {
+                Poll::Ready(())
+            } else {
+                *self.drain_waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    pub async fn wait_for_draining(&self) {
+        struct WaiterGuard<'a> {
+            queue: &'a CompletionQueue,
+            id: u64,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.queue.drain_start_wakers.borrow_mut().remove(&self.id);
+            }
+        }
+        let id = self.next_drain_waiter_id.get().wrapping_add(1);
+        self.next_drain_waiter_id.set(id);
+        let _guard = WaiterGuard { queue: self, id };
+        poll_fn(|cx| {
+            if self.draining.get() {
+                Poll::Ready(())
+            } else {
+                self.drain_start_wakers
+                    .borrow_mut()
+                    .insert(id, cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     pub fn push(&self, event: CompletionEvent) {
@@ -614,6 +669,17 @@ impl EventLoopState {
         }
     }
 
+    pub fn close_all_ws(&self) -> bool {
+        let mut any = false;
+        for sender in self.ws_senders.values() {
+            any |= sender.send(WsOutMsg::Close {
+                code: 1001,
+                reason: "Server shutting down".to_string(),
+            });
+        }
+        any
+    }
+
     pub fn get_server(&self, id: ServerId) -> Option<(String, Value)> {
         self.servers
             .get(&id)
@@ -763,7 +829,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsH
             }
         };
 
-        let _req_guard = queue.begin_request();
+        let req_guard = queue.begin_request();
         let head_request = parsed.method == "HEAD";
         let keep_alive = parsed.keep_alive && !queue.is_draining();
         reply.reset();
@@ -898,6 +964,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsH
                     ws_id,
                     event: WsEvent::Open,
                 });
+                drop(req_guard);
                 drive_ws_connection(ws_id, stream, leftover, false, sender, queue, false).await;
                 return;
             }
@@ -1975,5 +2042,24 @@ mod stream_capacity_tests {
             Some(CompletionEvent::ReleaseHttpStream { request_id }) => assert_eq!(request_id, 42),
             _ => panic!("expected ReleaseHttpStream event"),
         }
+    }
+
+    #[test]
+    fn drain_waiters_wake_and_cleanup_without_leaking() {
+        let queue = CompletionQueue::default();
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut f = std::pin::pin!(queue.wait_for_draining());
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(queue.drain_start_wakers.borrow().len(), 1);
+        }
+        // Dropping the future before drain removes its waker entry.
+        assert_eq!(queue.drain_start_wakers.borrow().len(), 0);
+
+        let guard = queue.begin_request();
+        let mut drained = std::pin::pin!(queue.wait_until_drained());
+        assert!(drained.as_mut().poll(&mut cx).is_pending());
+        drop(guard);
+        assert!(drained.as_mut().poll(&mut cx).is_ready());
     }
 }
