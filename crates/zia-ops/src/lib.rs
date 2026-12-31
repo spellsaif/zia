@@ -49,6 +49,8 @@ pub fn install_core(rt: &mut Runtime) {
         .expect("abort.js bootstrap must execute cleanly");
     rt.eval_bootstrap(include_str!("streams.js"))
         .expect("streams.js bootstrap must execute cleanly");
+    rt.eval_bootstrap(include_str!("form_data.js"))
+        .expect("form_data.js bootstrap must execute cleanly");
     rt.define_global("__ziaUrlParse", 2, zia_url_parse);
     rt.define_global("__ziaUtf8Encode", 1, zia_utf8_encode);
     rt.define_global("__ziaUtf8Decode", 1, zia_utf8_decode);

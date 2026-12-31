@@ -591,12 +591,57 @@
     globalThis.__ziaStreamInternal;
   delete globalThis.__ziaStreamInternal;
 
+  const { serializeMultipart, parseMultipart, MAX_BODY_BYTES } =
+    globalThis.__ziaFormDataInternal;
+  delete globalThis.__ziaFormDataInternal;
+
+  function ensureDefaultContentType(target, mimeType) {
+    if (!mimeType) return;
+    if (target._headers !== null) {
+      if (!target._headers.has("content-type")) {
+        target._headers.set("content-type", mimeType);
+      }
+      return;
+    }
+    if (target._flatHeaders === null) {
+      target._flatHeaders = ["content-type", mimeType];
+      return;
+    }
+    if (!scanFlatHas(target._flatHeaders, "content-type")) {
+      target._flatHeaders.push("content-type", mimeType);
+    }
+  }
+
+  async function parseBodyFormData(bytes, contentType) {
+    const ct = (contentType || "").toLowerCase();
+    if (ct.includes("multipart/form-data")) {
+      return parseMultipart(bytes, contentType);
+    }
+    if (ct.includes("application/x-www-form-urlencoded")) {
+      if (bytes.byteLength > MAX_BODY_BYTES) {
+        throw new RangeError(
+          `form-urlencoded body exceeds maximum size of ${MAX_BODY_BYTES} bytes`
+        );
+      }
+      const params = new URLSearchParams(utf8Decode(bytes));
+      const fd = new FormData();
+      for (const [k, v] of params) {
+        fd.append(k, v);
+      }
+      return fd;
+    }
+    throw new TypeError(`Unsupported Content-Type for formData(): ${contentType || "(missing)"}`);
+  }
+
   function bodyToBytes(body) {
     if (body === undefined || body === null) {
       return EMPTY_BYTES;
     }
     if (typeof body === "object" && body[INTERNAL_BODY_OWNER]) {
       return new Uint8Array(body[INTERNAL_BODY_OWNER]._ensureBytes());
+    }
+    if (body instanceof Blob) {
+      return new Uint8Array(body._bytes);
     }
     if (body instanceof Uint8Array) {
       return new Uint8Array(body);
@@ -718,6 +763,19 @@
         this._strBody = null;
         this._bytes = null;
         this._stream = body;
+      } else if (body instanceof FormData) {
+        const serialized = serializeMultipart(body);
+        this._hasBody = true;
+        this._strBody = null;
+        this._bytes = serialized.body;
+        ensureDefaultContentType(this, serialized.contentType);
+      } else if (body instanceof Blob) {
+        this._hasBody = true;
+        this._strBody = null;
+        this._bytes = new Uint8Array(body._bytes);
+        if (body.type) {
+          ensureDefaultContentType(this, body.type);
+        }
       } else {
         this._hasBody = true;
         this._strBody = null;
@@ -786,6 +844,18 @@
     async arrayBuffer() {
       const b = await this.bytes();
       return b.buffer;
+    }
+
+    async blob() {
+      const bytes = await this.bytes();
+      const ct = this.headers.get("content-type") || "";
+      return new Blob([bytes], { type: ct });
+    }
+
+    async formData() {
+      const bytes = await this.bytes();
+      const ct = this.headers.get("content-type") || "";
+      return parseBodyFormData(bytes, ct);
     }
 
     clone() {
@@ -888,8 +958,21 @@
       }
 
       if (hasExplicitBody) {
-        this._hasBody = true;
-        this._bytes = bodyToBytes(init.body);
+        if (init.body instanceof FormData) {
+          const serialized = serializeMultipart(init.body);
+          this._hasBody = true;
+          this._bytes = serialized.body;
+          ensureDefaultContentType(this, serialized.contentType);
+        } else if (init.body instanceof Blob) {
+          this._hasBody = true;
+          this._bytes = new Uint8Array(init.body._bytes);
+          if (init.body.type) {
+            ensureDefaultContentType(this, init.body.type);
+          }
+        } else {
+          this._hasBody = true;
+          this._bytes = bodyToBytes(init.body);
+        }
       } else if (isReq && input._hasBody) {
         this._hasBody = true;
         this._bytes = new Uint8Array(input._bytes);
@@ -951,6 +1034,18 @@
     async arrayBuffer() {
       const b = await this.bytes();
       return b.buffer;
+    }
+
+    async blob() {
+      const bytes = await this.bytes();
+      const ct = this.headers.get("content-type") || "";
+      return new Blob([bytes], { type: ct });
+    }
+
+    async formData() {
+      const bytes = await this.bytes();
+      const ct = this.headers.get("content-type") || "";
+      return parseBodyFormData(bytes, ct);
     }
 
     clone() {
