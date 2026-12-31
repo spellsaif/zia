@@ -36,6 +36,22 @@ jobs:
           ref: c2ded94c20d9e7b6fdba62966c3036960099d871
           path: wpt-checkout
           sparse-checkout: encoding
+      - name: Run pinned encoding subset on baseline (retain failures as evidence)
+        run: |
+          set +e
+          python3 scripts/run_wpt_encoding_subset.py --wpt wpt-checkout --binary "$RUNNER_TEMP/zia-baseline" --output target/wpt-baseline.json
+          result=$?
+          set -e
+          test "$result" -le 1
+          test -s target/wpt-baseline.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("target/wpt-baseline.json").read_text())
+          for path, entry in report["files"].items():
+              assert "error" not in entry, entry
+              print(path, [case["name"] for case in entry["cases"] if case["status"] != "pass"])
+          PY
       - name: Run pinned encoding subset (one documented unsupported UTF-16 case)
         run: |
           set +e
@@ -66,3 +82,4 @@ jobs:
           path: |
             target/web-api-comparison.json
             target/wpt-web-api.json
+            target/wpt-baseline.json
