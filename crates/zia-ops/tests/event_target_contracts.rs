@@ -129,7 +129,7 @@ fn event_fast_path_preserves_dispatch_rules() {
 }
 
 #[test]
-fn compact_listener_slot_transitions() {
+fn listener_list_mutation_and_signal_cleanup() {
     contract(
         r#"
         const t = new EventTarget();
@@ -146,12 +146,12 @@ fn compact_listener_slot_transitions() {
         t.addEventListener("x", second);
         t.addEventListener("x", third);
         t.dispatchEvent(new Event("x"));
-        if (log !== "first") throw new Error("snapshot after slot collapse");
+        if (log !== "first") throw new Error("snapshot after listener removal");
         t.dispatchEvent(new Event("x"));
-        if (log !== "firstlate") throw new Error("single slot after collapse");
+        if (log !== "firstlate") throw new Error("remaining listener");
         t.removeEventListener("x", late);
         t.dispatchEvent(new Event("x"));
-        if (log !== "firstlate") throw new Error("empty slot");
+        if (log !== "firstlate") throw new Error("empty listener list");
         const c = new AbortController();
         t.addEventListener("x", second, {signal:c.signal});
         t.addEventListener("x", third);
