@@ -236,9 +236,22 @@ async fn send_h2_stream_response(
                 if chunk.is_empty() {
                     continue;
                 }
-                if send_stream.send_data(Bytes::from(chunk), false).is_err() {
-                    body.abort();
-                    return;
+                let mut bytes = Bytes::from(chunk);
+                while !bytes.is_empty() {
+                    send_stream.reserve_capacity(bytes.len());
+                    let capacity = std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await;
+                    let Some(Ok(available)) = capacity else {
+                        body.abort();
+                        return;
+                    };
+                    if available == 0 {
+                        continue;
+                    }
+                    let part = bytes.split_to(available.min(bytes.len()));
+                    if send_stream.send_data(part, false).is_err() {
+                        body.abort();
+                        return;
+                    }
                 }
             }
             StreamChunk::Close => {

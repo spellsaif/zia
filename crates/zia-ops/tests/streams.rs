@@ -342,3 +342,120 @@ fn zia_serve_h2c_streams_response_chunks() {
     server_thread.join().expect("server thread");
     assert_eq!(body, "h2-one:h2-two");
 }
+
+#[test]
+fn zia_serve_h2c_sustained_stream_and_client_cancellation() {
+    let (tx, rx) = std::sync::mpsc::channel::<u16>();
+    let shutdown = zia_core::ShutdownSignal::new();
+    let shutdown_srv = shutdown.clone();
+    let server_thread = std::thread::spawn(move || {
+        let mut rt = Runtime::with_config(RuntimeConfig {
+            permissions: Permissions::unrestricted(),
+            shutdown: Some(shutdown_srv),
+            ..RuntimeConfig::default()
+        });
+        struct PortSender(std::sync::mpsc::Sender<u16>);
+        impl ConsoleSink for PortSender {
+            fn write_stdout(&mut self, line: &str) {
+                if let Some(p) = line.strip_prefix("PORT:") {
+                    if let Ok(port) = p.trim().parse::<u16>() {
+                        let _ = self.0.send(port);
+                    }
+                }
+            }
+            fn write_stderr(&mut self, _line: &str) {}
+        }
+        rt.set_console_sink(Box::new(PortSender(tx)));
+        install_core(&mut rt);
+        rt.eval_script(
+            r#"
+            let cancelled = 0;
+            const chunk = new TextEncoder().encode("x".repeat(65536));
+            const srv = Zia.serve({ hostname: "127.0.0.1", port: 0 }, (req) => {
+                if (req.url.endsWith("/cancelled")) return new Response(String(cancelled));
+                let remaining = 8;
+                return new Response(new ReadableStream({
+                    pull(controller) {
+                        if (remaining-- > 0) controller.enqueue(chunk);
+                        else controller.close();
+                    },
+                    cancel() { cancelled++; },
+                }));
+            });
+            console.log("PORT:" + srv.port);
+            "#,
+        )
+        .expect("controlled h2c server should run cleanly");
+    });
+
+    let port = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("server port");
+    let io_rt = compio::runtime::Runtime::new().unwrap();
+    let result = io_rt.block_on(compio::time::timeout(Duration::from_secs(10), async move {
+        let tcp = compio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let io =
+            zia_core::h2_server::TokioIo::new(Box::pin(compio::io::compat::AsyncStream::new(tcp)));
+        let (mut client, conn) = h2::client::Builder::new()
+            .initial_window_size(16384)
+            .handshake::<_, bytes::Bytes>(io)
+            .await
+            .unwrap();
+        compio::runtime::spawn(async move {
+            let _ = conn.await;
+        })
+        .detach();
+        let req = http::Request::builder()
+            .uri(format!("http://127.0.0.1:{port}/stream"))
+            .body(())
+            .unwrap();
+        let (resp_fut, _) = client.send_request(req, true).unwrap();
+        let resp = resp_fut.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let mut body = resp.into_body();
+        let mut received = 0;
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            assert!(chunk.iter().all(|byte| *byte == b'x'));
+            received += chunk.len();
+            compio::time::sleep(Duration::from_millis(2)).await;
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+        }
+        assert_eq!(received, 8 * 65536);
+
+        let req = http::Request::builder()
+            .uri(format!("http://127.0.0.1:{port}/stream"))
+            .body(())
+            .unwrap();
+        let (response, mut send) = client.send_request(req, true).unwrap();
+        let mut body = response.await.unwrap().into_body();
+        assert!(body.data().await.unwrap().is_ok());
+        send.send_reset(h2::Reason::CANCEL);
+        drop(body);
+
+        for _ in 0..20 {
+            compio::time::sleep(Duration::from_millis(10)).await;
+            let req = http::Request::builder()
+                .uri(format!("http://127.0.0.1:{port}/cancelled"))
+                .body(())
+                .unwrap();
+            let (response, _) = client.send_request(req, true).unwrap();
+            let mut body = response.await.unwrap().into_body();
+            let mut data = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                data.extend_from_slice(&chunk);
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+            }
+            if data == b"1" {
+                return true;
+            }
+        }
+        false
+    }));
+    shutdown.request();
+    server_thread.join().expect("server thread");
+    assert!(result.expect("controlled stream timed out"));
+}
