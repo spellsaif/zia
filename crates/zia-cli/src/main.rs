@@ -292,6 +292,7 @@ fn prepare_module(
 }
 
 fn run_prepared_module(source: &str, entry_key: &str, config: RuntimeConfig) -> ExitCode {
+    let permissions = config.permissions.clone();
     let resolver = zia_ts::ModuleResolver::new();
     let mut rt = Runtime::with_config(config);
     install_core(&mut rt);
@@ -299,10 +300,11 @@ fn run_prepared_module(source: &str, entry_key: &str, config: RuntimeConfig) -> 
     let result = rt.eval_module_with_loader(source, entry_key, move |specifier, referrer, attr| {
         let referrer_path = std::path::Path::new(referrer);
         let resolved = resolver.resolve(specifier, referrer_path).ok()?;
-        let key = fs::canonicalize(&resolved)
-            .unwrap_or_else(|_| resolved.clone())
-            .to_string_lossy()
-            .into_owned();
+        // Only the explicitly selected entry is loaded by the CLI. All imports
+        // share the same read policy, including data modules and dynamic imports.
+        let resolved = fs::canonicalize(resolved).ok()?;
+        permissions.check_read(&resolved).ok()?;
+        let key = resolved.to_string_lossy().into_owned();
 
         match attr {
             Some("bytes") => {
