@@ -138,3 +138,57 @@ fn governor_resets_object_baseline_after_gc_to_avoid_thrashing() {
     let second_eval = rt.evaluate_memory_pressure();
     assert_eq!(second_eval.reclaim_runs, 1);
 }
+
+#[test]
+fn native_io_bytes_do_not_trigger_js_cycle_gc() {
+    let mut rt = Runtime::new();
+    rt.set_memory_budget(MemoryBudget {
+        soft_limit_bytes: 16 * 1024,
+        hard_limit_bytes: 32 * 1024,
+        base_cache_bytes: 8 * 1024,
+        object_growth_gc_threshold: 0,
+    });
+    rt.define_global("queueLargeFetch", 0, |ctx: &mut Ctx, _this, _args| {
+        let (id, promise) = create_deferred(ctx)?;
+        zia_core::spawn_fetch_http(
+            ctx,
+            id,
+            "127.0.0.1:1",
+            "POST".to_string(),
+            "/".to_string(),
+            "127.0.0.1:1".to_string(),
+            Vec::new(),
+            vec![0; 64 * 1024],
+            None,
+        );
+        zia_core::cancel_fetch(ctx, id);
+        Ok(promise)
+    });
+    rt.eval_bootstrap("queueLargeFetch().catch(() => {});")
+        .expect("queue fetch");
+    let snap = rt.evaluate_memory_pressure();
+    assert_eq!(snap.io_buffer_bytes, 64 * 1024);
+    assert_eq!(snap.pressure, PressureLevel::Critical);
+    assert_eq!(snap.reclaim_runs, 0);
+    // Drain the cancelled fetch and confirm native accounting returns to zero.
+    rt.eval_script("0").expect("drain");
+    assert_eq!(rt.memory_snapshot().io_buffer_bytes, 0);
+}
+
+#[test]
+fn governor_backs_off_gc_when_live_array_buffers_cannot_be_reclaimed() {
+    let mut rt = Runtime::new();
+    rt.set_memory_budget(MemoryBudget {
+        soft_limit_bytes: 16 * 1024,
+        hard_limit_bytes: 32 * 1024,
+        base_cache_bytes: 8 * 1024,
+        object_growth_gc_threshold: 0,
+    });
+    rt.eval_script("globalThis.__live = new Uint8Array(40960);")
+        .expect("alloc should succeed");
+
+    let first = rt.evaluate_memory_pressure();
+    assert_eq!(first.reclaim_runs, 1);
+    let second = rt.evaluate_memory_pressure();
+    assert_eq!(second.reclaim_runs, 1);
+}

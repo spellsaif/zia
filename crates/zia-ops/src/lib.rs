@@ -15,9 +15,9 @@ use zia_core::{
     reply_http_request, reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
     reply_http_stream_start, schedule_timer, spawn_fetch_http, spawn_read_file,
     spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
-    take_http_request_headers, upgrade_http_to_ws, ws_close, ws_send_binary, ws_send_text,
-    ConsoleState, Ctx, HttpRequestId, HttpResponse, MonotonicClock, Permissions, PromiseId,
-    Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo, WsId,
+    take_http_request_headers, upgrade_http_to_ws, ws_buffered_amount, ws_close, ws_send_binary,
+    ws_send_text, ConsoleState, Ctx, HttpRequestId, HttpResponse, MonotonicClock, Permissions,
+    PromiseId, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo, WsId,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
@@ -86,6 +86,7 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaWsSendText", 2, zia_ws_send_text);
     rt.define_global("__ziaWsSendBinary", 2, zia_ws_send_binary);
     rt.define_global("__ziaWsClose", 3, zia_ws_close);
+    rt.define_global("__ziaWsBufferedAmount", 1, zia_ws_buffered_amount);
     let ws_dispatcher = eval_snap_value!(rt, "ws");
     rt.set_ws_dispatcher(ws_dispatcher);
 
@@ -1194,6 +1195,11 @@ fn zia_ws_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         .coerce_string(args.get(2).unwrap_or(&Value::Str("".into())))?
         .to_string();
     Ok(Value::Bool(ws_close(ctx, ws_id, code, reason)))
+}
+
+fn zia_ws_buffered_amount(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let ws_id = ctx.coerce_number(args.first().unwrap_or(&Value::Num(0.0)))? as WsId;
+    Ok(Value::Num(ws_buffered_amount(ctx, ws_id) as f64))
 }
 
 #[cfg(test)]

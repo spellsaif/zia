@@ -56,8 +56,8 @@ pub use event_loop::{
     reply_http_request, reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
     reply_http_stream_start, schedule_timer, settle_promise_after, spawn_fetch_http,
     spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
-    take_http_request_headers, upgrade_http_to_ws, ws_close, ws_send_binary, ws_send_text,
-    HttpDispatcher, HttpRequestId, ServerId, TimerId, WsDispatcher,
+    take_http_request_headers, upgrade_http_to_ws, ws_buffered_amount, ws_close, ws_send_binary,
+    ws_send_text, HttpDispatcher, HttpRequestId, ServerId, TimerId, WsDispatcher,
 };
 use event_loop::{
     host_value_to_js, spawn_command, AsyncCommand, CompletionEvent, CompletionQueue, EventLoopState,
@@ -1051,6 +1051,11 @@ impl Runtime {
                 let _ = self
                     .engine
                     .call_function(&dispatcher, Value::Undefined, &args);
+            }
+            CompletionEvent::ReleaseHttpStream { request_id } => {
+                if let Some(state) = self.engine.ctx().op_state().get_mut::<EventLoopState>() {
+                    state.remove_active_stream(request_id);
+                }
             }
             CompletionEvent::ShutdownRequested | CompletionEvent::DrainComplete => {}
         }

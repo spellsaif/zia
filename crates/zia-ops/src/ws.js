@@ -4,12 +4,14 @@
   const wsSendText = globalThis.__ziaWsSendText;
   const wsSendBinary = globalThis.__ziaWsSendBinary;
   const wsClose = globalThis.__ziaWsClose;
+  const wsBufferedAmount = globalThis.__ziaWsBufferedAmount;
 
   delete globalThis.__ziaWsUpgrade;
   delete globalThis.__ziaWsConnect;
   delete globalThis.__ziaWsSendText;
   delete globalThis.__ziaWsSendBinary;
   delete globalThis.__ziaWsClose;
+  delete globalThis.__ziaWsBufferedAmount;
 
   const CONNECTING = 0;
   const OPEN = 1;
@@ -106,20 +108,31 @@
       if (idx !== -1) list.splice(idx, 1);
     }
 
+    get bufferedAmount() {
+      if (this._id === null || this.readyState === CLOSED) {
+        return 0;
+      }
+      return wsBufferedAmount(this._id);
+    }
+
     send(data) {
       if (this.readyState !== OPEN || this._id === null) {
         throw new Error("WebSocket is not open");
       }
+      let ok;
       if (typeof data === "string") {
-        wsSendText(this._id, data);
+        ok = wsSendText(this._id, data);
       } else if (data instanceof Uint8Array) {
-        wsSendBinary(this._id, data);
+        ok = wsSendBinary(this._id, data);
       } else if (ArrayBuffer.isView(data)) {
-        wsSendBinary(this._id, new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+        ok = wsSendBinary(this._id, new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
       } else if (data instanceof ArrayBuffer) {
-        wsSendBinary(this._id, new Uint8Array(data));
+        ok = wsSendBinary(this._id, new Uint8Array(data));
       } else {
-        wsSendText(this._id, String(data));
+        ok = wsSendText(this._id, String(data));
+      }
+      if (!ok) {
+        throw new RangeError("WebSocket send queue limit exceeded");
       }
     }
 

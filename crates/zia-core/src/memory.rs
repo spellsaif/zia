@@ -55,6 +55,7 @@ pub struct MemoryGovernor {
     budget: MemoryBudget,
     io_buffer_bytes: usize,
     baseline_live_objects: Option<u64>,
+    next_js_byte_gc_threshold: usize,
     reclaim_runs: u64,
     last_reclaimed_objects: u64,
 }
@@ -71,6 +72,7 @@ impl MemoryGovernor {
             budget,
             io_buffer_bytes: 0,
             baseline_live_objects: None,
+            next_js_byte_gc_threshold: budget.soft_limit_bytes,
             reclaim_runs: 0,
             last_reclaimed_objects: 0,
         }
@@ -129,28 +131,41 @@ impl MemoryGovernor {
         }
     }
 
-    /// Evaluates byte pressure and live-object growth, invoking `lumen`'s refcount-based cycle
-    /// collector when either threshold is exceeded.
+    /// Evaluates JS-reclaimable byte pressure and live-object growth, invoking `lumen`'s
+    /// refcount-based cycle collector only when JS-owned pressure warrants it.
+    ///
+    /// Pure native `io_buffer_bytes` are intentionally excluded from triggering cycle GC
+    /// because garbage collection cannot reclaim Rust-owned socket or file buffers.
     pub fn evaluate_and_reclaim(&mut self, ctx: &mut Ctx) -> MemorySnapshot {
         let initial = self.snapshot(ctx);
+        if initial.array_buffer_bytes < self.budget.soft_limit_bytes {
+            self.next_js_byte_gc_threshold = self.budget.soft_limit_bytes;
+        }
         let baseline = *self
             .baseline_live_objects
             .get_or_insert(initial.live_objects);
-        let byte_pressure = matches!(
-            initial.pressure,
-            PressureLevel::Elevated | PressureLevel::Critical
-        );
+        let js_byte_pressure = self.next_js_byte_gc_threshold > 0
+            && initial.array_buffer_bytes >= self.next_js_byte_gc_threshold;
         let object_growth = self.budget.object_growth_gc_threshold > 0
             && initial.live_objects
                 >= baseline.saturating_add(self.budget.object_growth_gc_threshold);
 
-        if byte_pressure || object_growth {
+        if js_byte_pressure || object_growth {
             let reclaimed = ctx.collect_garbage_for_host().max(0) as u64;
             self.reclaim_runs += 1;
             self.last_reclaimed_objects = reclaimed;
             let after = self.snapshot(ctx);
             // Reset baseline to post-GC live count so genuinely live heaps do not thrash GC.
             self.baseline_live_objects = Some(after.live_objects);
+            // Back off JS byte-pressure threshold when live ArrayBuffers cannot be reclaimed.
+            if after.array_buffer_bytes >= self.budget.soft_limit_bytes {
+                self.next_js_byte_gc_threshold = after
+                    .array_buffer_bytes
+                    .saturating_mul(2)
+                    .max(self.budget.soft_limit_bytes.saturating_add(1));
+            } else {
+                self.next_js_byte_gc_threshold = self.budget.soft_limit_bytes;
+            }
             return after;
         }
         initial

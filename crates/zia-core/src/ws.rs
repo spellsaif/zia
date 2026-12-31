@@ -100,23 +100,66 @@ pub enum WsOutMsg {
     Close { code: u16, reason: String },
 }
 
-/// Single-threaded async outbound queue shared between JS ops and the `compio` writer task.
+/// Default upper bound on unsent application payload bytes queued per WebSocket (1 MiB).
+pub const MAX_WS_SEND_QUEUE_BYTES: usize = 1024 * 1024;
+/// Upper bound on queued outbound control frames (`Pong` / `Close`) to prevent Pong floods.
+const MAX_WS_CONTROL_QUEUE_LEN: usize = 32;
+
+/// Single-threaded byte-bounded outbound queue shared between JS ops and the `compio` writer task.
 #[derive(Default)]
 pub struct WsSender {
-    queue: RefCell<VecDeque<WsOutMsg>>,
+    control_queue: RefCell<VecDeque<WsOutMsg>>,
+    data_queue: RefCell<VecDeque<(WsOutMsg, usize)>>,
+    queued_bytes: Cell<usize>,
     waker: RefCell<Option<Waker>>,
     closed: Cell<bool>,
 }
 
 impl WsSender {
+    pub fn buffered_amount(&self) -> usize {
+        self.queued_bytes.get()
+    }
+
     pub fn send(&self, msg: WsOutMsg) -> bool {
         if self.closed.get() {
             return false;
         }
-        if matches!(msg, WsOutMsg::Close { .. }) {
-            self.closed.set(true);
+        match &msg {
+            WsOutMsg::Text(s) => {
+                let cost = s.len();
+                let current = self.queued_bytes.get();
+                if current.saturating_add(cost) > MAX_WS_SEND_QUEUE_BYTES {
+                    return false;
+                }
+                self.queued_bytes.set(current + cost);
+                self.data_queue.borrow_mut().push_back((msg, cost));
+            }
+            WsOutMsg::Binary(b) => {
+                let cost = b.len();
+                let current = self.queued_bytes.get();
+                if current.saturating_add(cost) > MAX_WS_SEND_QUEUE_BYTES {
+                    return false;
+                }
+                self.queued_bytes.set(current + cost);
+                self.data_queue.borrow_mut().push_back((msg, cost));
+            }
+            WsOutMsg::Pong(_) => {
+                let mut ctrl = self.control_queue.borrow_mut();
+                if ctrl.len() >= MAX_WS_CONTROL_QUEUE_LEN {
+                    // Drop the oldest queued Pong so control traffic stays bounded.
+                    if let Some(pos) = ctrl.iter().position(|m| matches!(m, WsOutMsg::Pong(_))) {
+                        ctrl.remove(pos);
+                    } else {
+                        return false;
+                    }
+                }
+                ctrl.push_back(msg);
+            }
+            WsOutMsg::Close { .. } => {
+                self.closed.set(true);
+                self.control_queue.borrow_mut().push_back(msg);
+            }
         }
-        self.queue.borrow_mut().push_back(msg);
         if let Some(waker) = self.waker.borrow_mut().take() {
             waker.wake();
         }
@@ -125,15 +168,27 @@ impl WsSender {
 
     pub fn shutdown(&self) {
         self.closed.set(true);
+        self.control_queue
+            .borrow_mut()
+            .retain(|msg| matches!(msg, WsOutMsg::Close { .. }));
+        self.data_queue.borrow_mut().clear();
+        self.queued_bytes.set(0);
         if let Some(waker) = self.waker.borrow_mut().take() {
             waker.wake();
         }
     }
 
-    async fn next_msg(&self) -> Option<WsOutMsg> {
+    fn mark_sent(&self, bytes: usize) {
+        self.queued_bytes
+            .set(self.queued_bytes.get().saturating_sub(bytes));
+    }
+
+    async fn next_msg(&self) -> Option<(WsOutMsg, usize)> {
         poll_fn(|cx| {
-            if let Some(msg) = self.queue.borrow_mut().pop_front() {
-                Poll::Ready(Some(msg))
+            if let Some(msg) = self.control_queue.borrow_mut().pop_front() {
+                Poll::Ready(Some((msg, 0)))
+            } else if let Some(entry) = self.data_queue.borrow_mut().pop_front() {
+                Poll::Ready(Some(entry))
             } else if self.closed.get() {
                 Poll::Ready(None)
             } else {
@@ -375,7 +430,7 @@ pub async fn drive_ws_connection<S: IntoWsHalves>(
     let mask_outbound = is_client;
 
     let writer_task = compio::runtime::spawn(async move {
-        while let Some(msg) = writer_sender.next_msg().await {
+        while let Some((msg, cost)) = writer_sender.next_msg().await {
             let (opcode, payload, is_close) = match msg {
                 WsOutMsg::Text(text) => (0x1, text.into_bytes(), false),
                 WsOutMsg::Binary(bytes) => (0x2, bytes, false),
@@ -385,10 +440,13 @@ pub async fn drive_ws_connection<S: IntoWsHalves>(
                 }
             };
             let Ok(frame) = encode_frame(opcode, &payload, mask_outbound) else {
+                writer_sender.mark_sent(cost);
                 break;
             };
             let BufResult(res, _) = writer.write_all(frame).await;
-            if res.is_err() || writer.flush().await.is_err() {
+            let flushed = res.is_ok() && writer.flush().await.is_ok();
+            writer_sender.mark_sent(cost);
+            if !flushed {
                 break;
             }
             if is_close {
@@ -554,4 +612,50 @@ pub fn parse_upgrade_response(buf: &[u8]) -> Result<Option<(String, usize)>, Str
     }
     let accept = accept.ok_or_else(|| "Missing Sec-WebSocket-Accept header".to_string())?;
     Ok(Some((accept, header_end + 4)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::Context;
+
+    #[test]
+    fn ws_sender_bounds_data_prioritizes_control_and_clears_on_shutdown() {
+        let sender = WsSender::default();
+        assert!(sender.send(WsOutMsg::Binary(vec![1; MAX_WS_SEND_QUEUE_BYTES])));
+        assert_eq!(sender.buffered_amount(), MAX_WS_SEND_QUEUE_BYTES);
+        assert!(!sender.send(WsOutMsg::Text("overflow".to_string())));
+        assert_eq!(sender.buffered_amount(), MAX_WS_SEND_QUEUE_BYTES);
+
+        // Control frames stay accepted and jump ahead of queued data frames.
+        assert!(sender.send(WsOutMsg::Pong(b"ok".to_vec())));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = std::pin::pin!(sender.next_msg());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Some((WsOutMsg::Pong(p), 0))) => assert_eq!(p, b"ok"),
+            _ => panic!("expected Pong before queued data"),
+        }
+
+        sender.shutdown();
+        assert_eq!(sender.buffered_amount(), 0);
+        let mut fut2 = std::pin::pin!(sender.next_msg());
+        assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Ready(None)));
+
+        // A queued Close frame must survive shutdown so the peer receives a clean handshake.
+        let closing = WsSender::default();
+        assert!(closing.send(WsOutMsg::Binary(vec![7; 64])));
+        assert!(closing.send(WsOutMsg::Pong(b"p".to_vec())));
+        assert!(closing.send(WsOutMsg::Close {
+            code: 1000,
+            reason: "bye".to_string(),
+        }));
+        closing.shutdown();
+        assert_eq!(closing.buffered_amount(), 0);
+        let mut close_fut = std::pin::pin!(closing.next_msg());
+        match close_fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Some((WsOutMsg::Close { code: 1000, .. }, 0))) => {}
+            _ => panic!("expected queued Close frame to survive shutdown"),
+        }
+    }
 }
