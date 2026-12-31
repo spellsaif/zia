@@ -220,6 +220,51 @@ pub fn serialize_http_response_into(out: &mut Vec<u8>, resp: &HttpResponse, keep
     out.extend_from_slice(&resp.body);
 }
 
+/// Serializes HTTP/1.1 response headers for a `Transfer-Encoding: chunked` stream.
+pub fn serialize_http_stream_head_into(
+    out: &mut Vec<u8>,
+    status: u16,
+    status_text: &str,
+    headers: &[(String, String)],
+    keep_alive: bool,
+) {
+    let reason = if status_text.is_empty() {
+        default_reason_phrase(status)
+    } else {
+        status_text
+    };
+
+    out.clear();
+    out.reserve(160);
+    out.extend_from_slice(b"HTTP/1.1 ");
+    push_usize(out, status as usize);
+    out.push(b' ');
+    out.extend_from_slice(reason.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            out.extend(name.bytes().map(|b| b.to_ascii_lowercase()));
+        } else {
+            out.extend_from_slice(name.as_bytes());
+        }
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"transfer-encoding: chunked");
+    out.extend_from_slice(if keep_alive {
+        b"\r\nconnection: keep-alive\r\n\r\n".as_slice()
+    } else {
+        b"\r\nconnection: close\r\n\r\n".as_slice()
+    });
+}
+
 /// Serializes an [`HttpResponse`] into HTTP/1.1 wire bytes.
 pub fn serialize_http_response(resp: &HttpResponse, keep_alive: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(128 + resp.body.len());

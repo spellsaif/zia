@@ -587,44 +587,9 @@
     return null;
   }
 
-  const INTERNAL_BODY_OWNER = Symbol("zia.bodyOwner");
-
-  function makeBodyStream(owner) {
-    let locked = false;
-    return {
-      [INTERNAL_BODY_OWNER]: owner,
-      get locked() {
-        return locked;
-      },
-      getReader() {
-        if (locked) {
-          throw new TypeError("Body stream is already locked");
-        }
-        locked = true;
-        let done = false;
-        return {
-          async read() {
-            if (done) {
-              return { value: undefined, done: true };
-            }
-            done = true;
-            owner.bodyUsed = true;
-            const bytes = owner._ensureBytes();
-            return { value: new Uint8Array(bytes), done: false };
-          },
-          releaseLock() {
-            locked = false;
-          },
-          async cancel() {
-            done = true;
-          },
-        };
-      },
-      async cancel() {
-        locked = false;
-      },
-    };
-  }
+  const { OWNER: INTERNAL_BODY_OWNER, makeOwnedStream: makeBodyStream } =
+    globalThis.__ziaStreamInternal;
+  delete globalThis.__ziaStreamInternal;
 
   function bodyToBytes(body) {
     if (body === undefined || body === null) {
@@ -648,6 +613,52 @@
       return utf8Encode(body.toString());
     }
     return utf8Encode(String(body));
+  }
+
+  function concatByteChunks(chunks) {
+    if (chunks.length === 0) return EMPTY_BYTES;
+    if (chunks.length === 1) return chunks[0];
+    let total = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      total += chunks[i].byteLength;
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], offset);
+      offset += chunks[i].byteLength;
+    }
+    return out;
+  }
+
+  async function drainReadableStream(stream) {
+    const reader = stream.getReader();
+    const chunks = [];
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value === undefined || value === null) continue;
+        if (value instanceof Uint8Array) {
+          chunks.push(value);
+        } else if (ArrayBuffer.isView(value)) {
+          chunks.push(
+            new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+          );
+        } else if (value instanceof ArrayBuffer) {
+          chunks.push(new Uint8Array(value));
+        } else if (typeof value === "string") {
+          chunks.push(utf8Encode(value));
+        } else {
+          chunks.push(utf8Encode(String(value)));
+        }
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch (_) {}
+    }
+    return concatByteChunks(chunks);
   }
 
   class Response {
@@ -680,6 +691,8 @@
         this._headers = null;
         this._flatHeaders = snapshotHeadersFlat(rawHeaders);
       }
+      this._stream = null;
+      this._bodyStream = null;
       if (body === undefined || body === null) {
         this._hasBody = false;
         this._strBody = null;
@@ -690,9 +703,21 @@
         this._bytes = null;
       } else if (typeof body === "object" && body[INTERNAL_BODY_OWNER]) {
         const owner = body[INTERNAL_BODY_OWNER];
-        this._hasBody = owner._hasBody;
-        this._strBody = owner._strBody !== undefined ? owner._strBody : null;
-        this._bytes = owner._bytes !== null ? new Uint8Array(owner._bytes) : null;
+        if (owner._stream !== undefined && owner._stream !== null) {
+          this._hasBody = true;
+          this._strBody = null;
+          this._bytes = null;
+          this._stream = owner._stream;
+        } else {
+          this._hasBody = owner._hasBody;
+          this._strBody = owner._strBody !== undefined ? owner._strBody : null;
+          this._bytes = owner._bytes !== null ? new Uint8Array(owner._bytes) : null;
+        }
+      } else if (body instanceof ReadableStream) {
+        this._hasBody = true;
+        this._strBody = null;
+        this._bytes = null;
+        this._stream = body;
       } else {
         this._hasBody = true;
         this._strBody = null;
@@ -714,7 +739,13 @@
       if (!this._hasBody) {
         return null;
       }
-      return makeBodyStream(this);
+      if (this._stream !== null) {
+        return this._stream;
+      }
+      if (this._bodyStream === null) {
+        this._bodyStream = makeBodyStream(this);
+      }
+      return this._bodyStream;
     }
 
     _ensureBytes() {
@@ -724,12 +755,23 @@
       return this._bytes;
     }
 
-    async text() {
+    async _consumeBytes() {
       this.bodyUsed = true;
-      if (this._strBody !== null) {
+      if (this._stream !== null) {
+        const s = this._stream;
+        this._stream = null;
+        this._bytes = await drainReadableStream(s);
+        return this._bytes;
+      }
+      return this._ensureBytes();
+    }
+
+    async text() {
+      if (this._stream === null && this._strBody !== null) {
+        this.bodyUsed = true;
         return this._strBody;
       }
-      return utf8Decode(this._ensureBytes());
+      return utf8Decode(await this._consumeBytes());
     }
 
     async json() {
@@ -738,8 +780,7 @@
     }
 
     async bytes() {
-      this.bodyUsed = true;
-      return new Uint8Array(this._ensureBytes());
+      return new Uint8Array(await this._consumeBytes());
     }
 
     async arrayBuffer() {
@@ -748,11 +789,18 @@
     }
 
     clone() {
-      const bodyCopy = !this._hasBody
-        ? null
-        : this._strBody !== null
-        ? this._strBody
-        : new Uint8Array(this._ensureBytes());
+      let bodyCopy;
+      if (!this._hasBody) {
+        bodyCopy = null;
+      } else if (this._stream !== null) {
+        const [b1, b2] = this._stream.tee();
+        this._stream = b1;
+        bodyCopy = b2;
+      } else if (this._strBody !== null) {
+        bodyCopy = this._strBody;
+      } else {
+        bodyCopy = new Uint8Array(this._ensureBytes());
+      }
       return new Response(bodyCopy, {
         status: this.status,
         statusText: this.statusText,
@@ -880,7 +928,10 @@
       if (!this._hasBody) {
         return null;
       }
-      return makeBodyStream(this);
+      if (!this._bodyStream) {
+        this._bodyStream = makeBodyStream(this);
+      }
+      return this._bodyStream;
     }
 
     _ensureBytes() {

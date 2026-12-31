@@ -3,6 +3,10 @@
   const httpClose = globalThis.__ziaHttpClose;
   const httpReply = globalThis.__ziaHttpReply;
   const httpFail = globalThis.__ziaHttpFail;
+  const httpStreamStart = globalThis.__ziaHttpStreamStart;
+  const httpStreamChunk = globalThis.__ziaHttpStreamChunk;
+  const httpStreamClose = globalThis.__ziaHttpStreamClose;
+  const httpStreamAbort = globalThis.__ziaHttpStreamAbort;
   const makeIncomingRequest = Request._fromIncoming;
   const detachIncomingHeaders = Request._detachIncoming;
 
@@ -10,6 +14,10 @@
   delete globalThis.__ziaHttpClose;
   delete globalThis.__ziaHttpReply;
   delete globalThis.__ziaHttpFail;
+  delete globalThis.__ziaHttpStreamStart;
+  delete globalThis.__ziaHttpStreamChunk;
+  delete globalThis.__ziaHttpStreamClose;
+  delete globalThis.__ziaHttpStreamAbort;
   delete Request._fromIncoming;
   delete Request._detachIncoming;
 
@@ -72,6 +80,56 @@
     return res._flatHeaders;
   }
 
+  let sharedEncoder = null;
+
+  function toStreamBytes(chunk) {
+    if (chunk instanceof Uint8Array) return chunk;
+    if (ArrayBuffer.isView(chunk)) {
+      return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    }
+    if (chunk instanceof ArrayBuffer) {
+      return new Uint8Array(chunk);
+    }
+    if (sharedEncoder === null) {
+      sharedEncoder = new TextEncoder();
+    }
+    return sharedEncoder.encode(typeof chunk === "string" ? chunk : String(chunk));
+  }
+
+  async function pumpStream(requestId, stream) {
+    let reader;
+    try {
+      reader = stream.getReader();
+    } catch (_) {
+      httpStreamAbort(requestId);
+      return;
+    }
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          httpStreamClose(requestId);
+          return;
+        }
+        if (value === undefined || value === null) continue;
+        const bytes = toStreamBytes(value);
+        if (bytes.byteLength === 0) continue;
+        if (!httpStreamChunk(requestId, bytes)) {
+          try {
+            await reader.cancel();
+          } catch (_) {}
+          return;
+        }
+      }
+    } catch (_) {
+      httpStreamAbort(requestId);
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch (_) {}
+    }
+  }
+
   function sendResponse(requestId, req, res) {
     if (!(res instanceof Response)) {
       httpFail(requestId, "Zia.serve handler must return a Response");
@@ -79,6 +137,16 @@
     }
     detachIncomingHeaders(req);
     const flatHeaders = extractFlatHeaders(res);
+    if (res._stream !== null) {
+      const stream = res._stream;
+      res._stream = null;
+      res.bodyUsed = true;
+      if (!httpStreamStart(requestId, res.status, res.statusText || "", flatHeaders)) {
+        return;
+      }
+      pumpStream(requestId, stream);
+      return;
+    }
     const body = res._strBody !== null ? res._strBody : res._bytes;
     res.bodyUsed = true;
     httpReply(requestId, res.status, res.statusText || "", flatHeaders, body);

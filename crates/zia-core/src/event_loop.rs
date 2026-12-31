@@ -19,7 +19,7 @@ use lumen::embed::{Ctx, Value};
 use crate::h2_server::{serve_h2_connection, TokioIo, H2_PREFACE};
 use crate::http::{
     parse_http_request, parse_http_response, serialize_http_request, serialize_http_response_into,
-    HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES,
+    serialize_http_stream_head_into, HttpRequest, HttpResponse, MAX_BODY_BYTES, MAX_HEADER_BYTES,
 };
 use crate::promise::{HostValue, PromiseId, PromiseTable};
 use crate::tls;
@@ -31,16 +31,103 @@ pub type ServerId = u64;
 /// Monotonic, never-reused identifier for an in-flight HTTP request (starts at 1).
 pub type HttpRequestId = u64;
 
-/// Single-threaded oneshot slot carrying an [`HttpResponse`] back to a `compio` connection task.
+/// A single chunk pushed from a JS `ReadableStream` to an HTTP connection task.
+pub enum StreamChunk {
+    Data(Vec<u8>),
+    Close,
+    Abort,
+}
+
+/// Single-threaded chunk queue connecting a JS `ReadableStream` response to a `compio` writer.
+#[derive(Default)]
+pub struct HttpStreamBody {
+    chunks: RefCell<VecDeque<StreamChunk>>,
+    waker: RefCell<Option<Waker>>,
+    closed: Cell<bool>,
+    cancelled: Cell<bool>,
+}
+
+impl HttpStreamBody {
+    pub fn push_chunk(&self, data: Vec<u8>) -> bool {
+        if self.closed.get() || self.cancelled.get() {
+            return false;
+        }
+        self.chunks.borrow_mut().push_back(StreamChunk::Data(data));
+        if let Some(waker) = self.waker.borrow_mut().take() {
+            waker.wake();
+        }
+        true
+    }
+
+    pub fn close(&self) {
+        if self.closed.replace(true) || self.cancelled.get() {
+            return;
+        }
+        self.chunks.borrow_mut().push_back(StreamChunk::Close);
+        if let Some(waker) = self.waker.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+
+    pub fn abort(&self) {
+        if self.cancelled.replace(true) {
+            return;
+        }
+        self.closed.set(true);
+        self.chunks.borrow_mut().push_back(StreamChunk::Abort);
+        if let Some(waker) = self.waker.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+
+    pub async fn next_chunk(&self) -> StreamChunk {
+        poll_fn(|cx| {
+            if let Some(chunk) = self.chunks.borrow_mut().pop_front() {
+                Poll::Ready(chunk)
+            } else if self.cancelled.get() {
+                Poll::Ready(StreamChunk::Abort)
+            } else if self.closed.get() {
+                Poll::Ready(StreamChunk::Close)
+            } else {
+                *self.waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+/// Reply delivered from JS back to either an HTTP/1.1 or HTTP/2 connection task.
+pub enum HttpReply {
+    /// Complete response serialized in one shot (hot path).
+    Buffered(HttpResponse),
+    /// Incremental chunked response driven by a JS `ReadableStream`.
+    Stream {
+        status: u16,
+        status_text: String,
+        headers: Vec<(String, String)>,
+        body: Rc<HttpStreamBody>,
+    },
+}
+
+/// Single-threaded oneshot slot carrying an [`HttpReply`] back to a `compio` connection task.
 #[derive(Default)]
 pub struct HttpReplySlot {
-    response: RefCell<Option<HttpResponse>>,
+    reply: RefCell<Option<HttpReply>>,
     waker: RefCell<Option<Waker>>,
 }
 
 impl HttpReplySlot {
     pub fn send(&self, response: HttpResponse) {
-        *self.response.borrow_mut() = Some(response);
+        self.send_reply(HttpReply::Buffered(response));
+    }
+
+    pub fn send_reply(&self, reply: HttpReply) {
+        *self.reply.borrow_mut() = Some(reply);
         if let Some(waker) = self.waker.borrow_mut().take() {
             waker.wake();
         }
@@ -49,13 +136,13 @@ impl HttpReplySlot {
     /// Clears any stale response or waker before reusing this slot for the next
     /// sequential HTTP/1.1 request on the same connection.
     pub fn reset(&self) {
-        *self.response.borrow_mut() = None;
+        *self.reply.borrow_mut() = None;
         *self.waker.borrow_mut() = None;
     }
 
-    pub async fn wait(&self) -> HttpResponse {
+    pub async fn wait_reply(&self) -> HttpReply {
         poll_fn(|cx| {
-            if let Some(resp) = self.response.borrow_mut().take() {
+            if let Some(resp) = self.reply.borrow_mut().take() {
                 Poll::Ready(resp)
             } else {
                 *self.waker.borrow_mut() = Some(cx.waker().clone());
@@ -63,6 +150,23 @@ impl HttpReplySlot {
             }
         })
         .await
+    }
+
+    pub async fn wait(&self) -> HttpResponse {
+        match self.wait_reply().await {
+            HttpReply::Buffered(resp) => resp,
+            HttpReply::Stream {
+                status,
+                status_text,
+                headers,
+                ..
+            } => HttpResponse {
+                status,
+                status_text,
+                headers,
+                body: Vec::new(),
+            },
+        }
     }
 }
 
@@ -260,6 +364,7 @@ pub struct EventLoopState {
     timers: HashMap<TimerId, TimerEntry>,
     servers: HashMap<ServerId, HttpServerEntry>,
     pending_replies: HashMap<HttpRequestId, PendingHttpRequest>,
+    active_streams: HashMap<HttpRequestId, Rc<HttpStreamBody>>,
     promise_io_bytes: HashMap<PromiseId, usize>,
     fetch_cancels: HashMap<PromiseId, Rc<FetchCancel>>,
     tls_client_config: Option<Arc<rustls::ClientConfig>>,
@@ -500,20 +605,81 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             reply: Rc::clone(&reply),
         });
 
-        let response = reply.wait().await;
-        let keep_alive = keep_alive && !queue.is_draining();
-        serialize_http_response_into(&mut wire, &response, keep_alive);
-        let BufResult(write_res, buf) = stream.write_all(wire).await;
-        wire = buf;
-        if wire.capacity() > 64 * 1024 {
-            wire = Vec::with_capacity(256);
-        }
-        if write_res.is_err() || (needs_flush && stream.flush().await.is_err()) {
-            return;
-        }
-        if !keep_alive {
-            let _ = stream.shutdown().await;
-            return;
+        match reply.wait_reply().await {
+            HttpReply::Buffered(response) => {
+                let keep_alive = keep_alive && !queue.is_draining();
+                serialize_http_response_into(&mut wire, &response, keep_alive);
+                let BufResult(write_res, buf) = stream.write_all(wire).await;
+                wire = buf;
+                if wire.capacity() > 64 * 1024 {
+                    wire = Vec::with_capacity(256);
+                }
+                if write_res.is_err() || (needs_flush && stream.flush().await.is_err()) {
+                    return;
+                }
+                if !keep_alive {
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            }
+            HttpReply::Stream {
+                status,
+                status_text,
+                headers,
+                body,
+            } => {
+                let keep_alive = keep_alive && !queue.is_draining();
+                serialize_http_stream_head_into(
+                    &mut wire,
+                    status,
+                    &status_text,
+                    &headers,
+                    keep_alive,
+                );
+                let BufResult(head_res, buf) = stream.write_all(wire).await;
+                wire = buf;
+                if head_res.is_err() || stream.flush().await.is_err() {
+                    body.abort();
+                    return;
+                }
+                loop {
+                    match body.next_chunk().await {
+                        StreamChunk::Data(chunk) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            wire.clear();
+                            wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                            wire.extend_from_slice(&chunk);
+                            wire.extend_from_slice(b"\r\n");
+                            let BufResult(write_res, buf) = stream.write_all(wire).await;
+                            wire = buf;
+                            if write_res.is_err() || stream.flush().await.is_err() {
+                                body.abort();
+                                return;
+                            }
+                        }
+                        StreamChunk::Close => {
+                            let BufResult(end_res, _) = stream.write_all(b"0\r\n\r\n").await;
+                            if end_res.is_err() || stream.flush().await.is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                        StreamChunk::Abort => {
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                    }
+                }
+                if wire.capacity() > 64 * 1024 {
+                    wire = Vec::with_capacity(256);
+                }
+                if !keep_alive {
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            }
         }
     }
 }
@@ -875,6 +1041,72 @@ pub fn reply_http_request(ctx: &mut Ctx, request_id: HttpRequestId, response: Ht
         .and_then(|s| s.take_http_reply(request_id));
     if let Some(slot) = slot {
         slot.send(response);
+    }
+}
+
+/// Begins a chunked/streaming HTTP response for `request_id`.
+pub fn reply_http_stream_start(
+    ctx: &mut Ctx,
+    request_id: HttpRequestId,
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+) -> bool {
+    let Some(state) = ctx.op_state().get_mut::<EventLoopState>() else {
+        return false;
+    };
+    let Some(slot) = state.take_http_reply(request_id) else {
+        return false;
+    };
+    let body = Rc::new(HttpStreamBody::default());
+    state.active_streams.insert(request_id, Rc::clone(&body));
+    slot.send_reply(HttpReply::Stream {
+        status,
+        status_text,
+        headers,
+        body,
+    });
+    true
+}
+
+/// Pushes a body chunk onto an active streaming HTTP response.
+/// Returns `false` if the stream was already closed or cancelled by the client.
+pub fn reply_http_stream_chunk(ctx: &mut Ctx, request_id: HttpRequestId, chunk: Vec<u8>) -> bool {
+    let Some(body) = ctx
+        .op_state()
+        .get::<EventLoopState>()
+        .and_then(|s| s.active_streams.get(&request_id).cloned())
+    else {
+        return false;
+    };
+    if body.is_cancelled() {
+        if let Some(s) = ctx.op_state().get_mut::<EventLoopState>() {
+            s.active_streams.remove(&request_id);
+        }
+        return false;
+    }
+    body.push_chunk(chunk)
+}
+
+/// Cleanly ends an active streaming HTTP response.
+pub fn reply_http_stream_close(ctx: &mut Ctx, request_id: HttpRequestId) {
+    if let Some(body) = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .and_then(|s| s.active_streams.remove(&request_id))
+    {
+        body.close();
+    }
+}
+
+/// Aborts an active streaming HTTP response (for example when the JS stream errors).
+pub fn reply_http_stream_abort(ctx: &mut Ctx, request_id: HttpRequestId) {
+    if let Some(body) = ctx
+        .op_state()
+        .get_mut::<EventLoopState>()
+        .and_then(|s| s.active_streams.remove(&request_id))
+    {
+        body.abort();
     }
 }
 
