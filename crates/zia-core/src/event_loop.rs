@@ -1425,10 +1425,16 @@ pub fn spawn_fetch_http(
     body: Vec<u8>,
     tls_domain: Option<String>,
 ) {
+    // Account for the owned request payload until its completion is dispatched.
+    let bytes = body.len();
+    if let Some(gov) = ctx.op_state().get_mut::<crate::memory::MemoryGovernor>() {
+        gov.track_io_alloc(bytes);
+    }
     let state = ctx
         .op_state()
         .get_mut::<EventLoopState>()
         .expect("EventLoopState must be installed in Runtime");
+    state.track_promise_io_bytes(id, bytes);
     let tls = tls_domain.map(|domain| {
         let connector = tls::connector_from_config(state.tls_client_config());
         (connector, domain)
