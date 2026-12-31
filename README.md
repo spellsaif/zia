@@ -51,17 +51,19 @@ Example `zia.jsonc` (schema at [docs/zia.schema.json](docs/zia.schema.json)):
 
 ## Implemented APIs
 
-* **Core:** `console.log` / `warn` / `error`, `queueMicrotask`, `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`
-* **Filesystem (`Zia.*`):** `Zia.readFile`, `Zia.readTextFile`, `Zia.writeFile`, `Zia.stat` (async `compio::fs`, Two-Phase Argument Coercion)
-* **Web & Networking:** `URL`, `URLSearchParams`, `Headers` (incl. `getSetCookie()`), `Request`, `Response`, `TextEncoder`, `TextDecoder`, `Zia.serve(options, handler)` (HTTP/1.1, `h2c`, TLS ALPN `h2` via `{ cert, key }`), `fetch()` (`http://` and `https://` via `rustls` + `webpki-roots`), `Zia.workerId` / `Zia.workerCount`, `Zia.kv` (in-process TTL KV across `zia serve` workers)
+* **Core:** `console.log` / `warn` / `error`, `queueMicrotask`, `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`, `atob`, `btoa`, `performance.now()`, `structuredClone`, `AbortController`, `AbortSignal`, `DOMException`
+* **Host (`Zia.*`):** `Zia.readFile`, `Zia.readTextFile`, `Zia.writeFile`, `Zia.stat` (async `compio::fs`, Two-Phase Argument Coercion), `Zia.env` (`get`, `has`, `toObject` under `--allow-env`), `Zia.serve(options, handler)` (HTTP/1.1, chunked streaming, `h2c`, TLS ALPN `h2`, graceful `SIGINT`/`SIGTERM` draining), `Zia.upgradeWebSocket(req)`, `Zia.workerId` / `Zia.workerCount`, `Zia.kv` (byte-bounded in-process TTL KV across workers)
+* **Web & Networking:** `URL`, `URLSearchParams`, `Headers` (incl. `getSetCookie()`), `Request`, `Response`, `fetch()` (`http://` & `https://` with `AbortSignal` cancellation), `TextEncoder`, `TextDecoder`, `ReadableStream` / `WritableStream` / `TransformStream` / `TextEncoderStream` / `TextDecoderStream`, `Blob`, `File`, `FormData` (RFC 7578 multipart & urlencoded), `WebSocket` (`ws://` client + server upgrade), `crypto.randomUUID()`, `crypto.getRandomValues()`, `CryptoKey`, `crypto.subtle` (`digest`, `HMAC`, `ECDSA` P-256/P-384, `Ed25519` via `ring`)
+
+See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for real-world npm package test results (`hono`, `zod`, `valibot`, `jose`).
 
 ## Workspace Layout
 
 | Crate | Purpose | Safety |
 | :--- | :--- | :--- |
-| `crates/zia-cli` | `zia` binary (`run`, `serve`, `eval`), `ClassAlloc`, CLI flags, `zia.jsonc` discovery, worker spawning | `#![forbid(unsafe_code)]` |
-| `crates/zia-core` | `lumen` + lazy `compio` event loop, HTTP/1.1 + HTTP/2 (`h2`) + `rustls` TLS, `PromiseTable`, `Permissions`, `ZiaConfig`, `MemoryGovernor` (cycle GC) | Adapter boundary for `lumen` |
-| `crates/zia-ops` | Host APIs (`console`, timers, `Zia.*`, Web HTTP, `Zia.serve`, `fetch`) | `#![forbid(unsafe_code)]` |
+| `crates/zia-cli` | `zia` binary (`run`, `serve`, `eval`), `ClassAlloc`, CLI flags, `zia.jsonc` discovery, fail-fast worker spawning | `#![forbid(unsafe_code)]` |
+| `crates/zia-core` | `lumen` + lazy `compio` event loop, HTTP/1.1 + HTTP/2 (`h2`) + `rustls` TLS, RFC 6455 WebSocket codec, `ring` WebCrypto, graceful shutdown, `PromiseTable`, `Permissions`, `ZiaConfig`, `MemoryGovernor` (cycle GC) | Adapter boundary for `lumen` |
+| `crates/zia-ops` | Host APIs (`console`, timers, `Zia.*`, Web Streams, `Blob`/`File`/`FormData`, Web HTTP, `Zia.serve`, `fetch`, WebCrypto, WebSocket) | `#![forbid(unsafe_code)]` |
 | `crates/zia-ts` | TypeScript/JSX stripping (`oxc_transformer`) & module resolution (`oxc_resolver`) | Pure Rust |
 
 ## Development

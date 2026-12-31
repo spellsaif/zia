@@ -6,25 +6,37 @@ Zia targets **pure-ESM, Web-standard libraries** (WinterTC-aligned). It intentio
 
 ## Verified Packages (Dec 2026)
 
-Installed in an isolated temp project with `npm install hono zod valibot` and executed with `zia run`:
+Installed in an isolated temp project and executed with `target/release/zia run`:
 
 | Package | Version | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| **`zod`** | `^4.6.7` | **Works** | `z.object`, `parse`, `safeParse`, regex/email validation all pass out of the box. |
-| **`valibot`** | `^1.6.0` | **Works** | `v.object`, `v.pipe`, `v.parse`, `v.safeParse` all pass out of the box. |
-| **`hono`** | `^5.0.7` | **Works (core + CORS + JSX)** | Routing, `app.request()`, `Zia.serve(opts, (req) => app.fetch(req))`, `hono/cors`, and `hono/jsx` (with `/** @jsxImportSource hono/jsx */`) work. `Response.body` / `Request.body` re-wrapping (`new Response(res.body, res)`) fixed in this PR. |
-| `hono/basic-auth` | `^5.0.7` | **Blocked** | Needs `btoa` / `atob` (tracked in follow-up Web API PR). |
-| `hono/jwt` | `^5.0.7` | **Blocked** | Needs `btoa` / `atob` and `crypto.subtle` (SHA/HMAC) (tracked in follow-up Web API PR). |
-| `hono/etag` | `^5.0.7` | **Partial** | Returns `200`, but `etag` header is `null` without `crypto.subtle.digest`. |
-| Hono timing middleware | `^5.0.7` | **Blocked** | Needs `performance.now()` (tracked in follow-up Web API PR). |
-| **`react` / `react-dom`** | — | **Not supported** | npm builds rely on CommonJS (`require()`), `process.env.NODE_ENV`, and `ReadableStream` / `MessageChannel` for SSR streaming. Use pure-ESM JSX (such as `hono/jsx`) instead. |
+| **`zod`** | `^4.6.7` | **Works** | `z.object`, `parse`, `safeParse`, regex/email validation pass out of the box. |
+| **`valibot`** | `^1.6.0` | **Works** | `v.object`, `v.pipe`, `v.parse`, `v.safeParse` pass out of the box. |
+| **`hono`** | `^5.0.7` | **Works** | Core routing, `app.request()`, `Zia.serve(opts, (req) => app.fetch(req))`, `hono/cors`, `hono/jsx` (`/** @jsxImportSource hono/jsx */`). |
+| `hono/timing` | `^5.0.7` | **Works** | Verified `server-timing` header via `performance.now()`. |
+| `hono/etag` | `^5.0.7` | **Works** | Verified `etag` generation via `crypto.subtle.digest` and `304` on `if-none-match`. |
+| `hono/basic-auth` | `^5.0.7` | **Works** | Verified `401` / `200` via `btoa` / `atob`. |
+| `hono/jwt` | `^5.0.7` | **Works** | Verified `HS256`, `ES256` (P-256 JWK), and `EdDSA` (Ed25519 JWK) sign & verify. |
+| `hono/streaming` (`streamSSE`) | `^5.0.7` | **Works** | Verified SSE output over `ReadableStream` and chunked HTTP/1.1 / HTTP/2 streaming. |
+| `FormData` upload in Hono | `^5.0.7` | **Works** | Verified `c.req.formData()` multipart upload with `File` text/name round-trip. |
+| **`jose`** | `^6.3.1` | **Works** | `ES256`, `EdDSA`, and `HS256` `SignJWT`/`jwtVerify` pass out of the box (unblocked by `structuredClone` in #35). |
+| **`react` / `react-dom`** | — | **Not supported** | npm builds rely on CommonJS (`require()`), `process.env.NODE_ENV`, and `MessageChannel` for SSR streaming. Use pure-ESM JSX (such as `hono/jsx`) instead. |
 
-## Currently Missing Web APIs
+## Currently Implemented Web Standards
 
-- `atob` / `btoa`
-- `performance.now()`
-- `crypto.subtle` (`digest`, HMAC `importKey` / `sign` / `verify`)
-- `ReadableStream` / `WritableStream` / `TransformStream` (streaming responses, SSE)
-- `FormData` / `Blob` / `File`
-- `WebSocket`
-- `Event` / `EventTarget`
+- `URL`, `URLSearchParams`, `Headers` (incl. `getSetCookie()`), `Request`, `Response` (incl. `.blob()`, `.formData()`), `fetch()` (`http://` & `https://`)
+- `TextEncoder`, `TextDecoder`, `atob`, `btoa`, `performance.now()`, `structuredClone`
+- `AbortController`, `AbortSignal`, `DOMException` (with in-flight `fetch()` cancellation)
+- `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoderStream`, `TextDecoderStream` (plus chunked HTTP/1.1 & native HTTP/2 streaming in `Zia.serve`)
+- `Blob`, `File`, `FormData` (RFC 7578 `multipart/form-data` & `application/x-www-form-urlencoded`, bounded to `16 MiB` / `1024` parts)
+- `crypto.randomUUID()`, `crypto.getRandomValues()`, `CryptoKey`, `crypto.subtle` (`digest`, `generateKey`, `importKey`/`exportKey` for `raw`/`pkcs8`/`jwk`, `sign`/`verify` for `HMAC`, `ECDSA` P-256/P-384, and `Ed25519` via `ring`)
+- `WebSocket` client (`ws://`, with `--allow-net` enforced pre-DNS) and `Zia.upgradeWebSocket(req)` server upgrade (RFC 6455, lock-free duplex TCP, `1 MiB` frame cap)
+
+## Known Gaps / Post-`v0.1.0`
+
+- `Event` / `EventTarget` / `CustomEvent`
+- `wss://` / TLS WebSocket upgrades (currently plaintext TCP only)
+- Streaming outbound `fetch()` response bodies (currently buffered)
+- `TextDecoder` `{ stream: true }` multi-byte UTF-8 state across split chunk boundaries
+- `crypto.subtle` symmetric ciphers (`AES-GCM`) and `RSA`
+- `new Worker` (blocked on upstream `lumen` lacking an execution interrupt/cancel hook)
