@@ -782,6 +782,35 @@
     return concatByteChunks(chunks);
   }
 
+  // Do not allocate a stream for ordinary buffered text/byte reads.
+  function bodyUsed(owner) {
+    const stream = owner._stream || owner._bodyStream;
+    return owner._used || Boolean(stream && stream._disturbed);
+  }
+
+  function checkBody(owner) {
+    const stream = owner._stream || owner._bodyStream;
+    if (bodyUsed(owner) || (stream && stream.locked)) {
+      throw new TypeError("Body has already been consumed or is locked");
+    }
+  }
+
+  function checkStream(stream) {
+    if (stream.locked || stream._disturbed) {
+      throw new TypeError("Cannot use a locked or disturbed body stream");
+    }
+    return stream;
+  }
+
+  async function consumeBody(owner) {
+    if (!owner._hasBody) return EMPTY_BYTES;
+    checkBody(owner);
+    const stream = owner._stream || owner._bodyStream;
+    if (stream) return drainReadableStream(stream);
+    owner._used = true;
+    return owner._ensureBytes();
+  }
+
   class Response {
     constructor(body = null, init) {
       let status = 200;
@@ -798,6 +827,9 @@
           statusText = String(init.statusText);
         }
         rawHeaders = init.headers;
+      }
+      if (body != null && (status === 204 || status === 205 || status === 304)) {
+        throw new TypeError("Response status does not allow a body");
       }
       this.status = status;
       this.statusText = statusText;
@@ -822,23 +854,11 @@
         this._hasBody = true;
         this._strBody = body;
         this._bytes = null;
-      } else if (typeof body === "object" && body[INTERNAL_BODY_OWNER]) {
-        const owner = body[INTERNAL_BODY_OWNER];
-        if (owner._stream !== undefined && owner._stream !== null) {
-          this._hasBody = true;
-          this._strBody = null;
-          this._bytes = null;
-          this._stream = owner._stream;
-        } else {
-          this._hasBody = owner._hasBody;
-          this._strBody = owner._strBody !== undefined ? owner._strBody : null;
-          this._bytes = owner._bytes !== null ? new Uint8Array(owner._bytes) : null;
-        }
       } else if (body instanceof ReadableStream) {
         this._hasBody = true;
         this._strBody = null;
         this._bytes = null;
-        this._stream = body;
+        this._stream = checkStream(body);
       } else if (body instanceof FormData) {
         const serialized = serializeMultipart(body);
         this._hasBody = true;
@@ -857,7 +877,7 @@
         this._strBody = null;
         this._bytes = bodyToBytes(body);
       }
-      this.bodyUsed = false;
+      this._used = false;
     }
 
     get headers() {
@@ -867,6 +887,10 @@
         this._headers = new Headers(INTERNAL_FLAT_HEADERS, flat);
       }
       return this._headers;
+    }
+
+    get bodyUsed() {
+      return bodyUsed(this);
     }
 
     get body() {
@@ -889,23 +913,13 @@
       return this._bytes;
     }
 
-    async _consumeBytes() {
-      this.bodyUsed = true;
-      if (this._stream !== null) {
-        const s = this._stream;
-        this._stream = null;
-        this._bytes = await drainReadableStream(s);
-        return this._bytes;
-      }
-      return this._ensureBytes();
-    }
-
     async text() {
-      if (this._stream === null && this._strBody !== null) {
-        this.bodyUsed = true;
+      if (this._stream === null && this._bodyStream === null && this._strBody !== null) {
+        checkBody(this);
+        this._used = true;
         return this._strBody;
       }
-      return utf8Decode(await this._consumeBytes());
+      return utf8Decode(await consumeBody(this));
     }
 
     async json() {
@@ -914,7 +928,7 @@
     }
 
     async bytes() {
-      return new Uint8Array(await this._consumeBytes());
+      return new Uint8Array(await consumeBody(this));
     }
 
     async arrayBuffer() {
@@ -935,6 +949,7 @@
     }
 
     clone() {
+      checkBody(this);
       let bodyCopy;
       if (!this._hasBody) {
         bodyCopy = null;
@@ -990,6 +1005,8 @@
 
   class Request {
     constructor(input, init, _inMethod, _inReqId, _inBody) {
+      this._stream = null;
+      this._bodyStream = null;
       if (input === INTERNAL_INCOMING) {
         this.url = init;
         this.method = _inMethod;
@@ -1003,7 +1020,7 @@
           this._hasBody = false;
           this._bytes = EMPTY_BYTES;
         }
-        this.bodyUsed = false;
+        this._used = false;
         this.signal = null;
         return;
       }
@@ -1029,12 +1046,16 @@
       this.signal = rawSignal || null;
 
       const hasExplicitBody = init.body !== undefined && init.body !== null;
-      if ((this.method === "GET" || this.method === "HEAD") && hasExplicitBody) {
+      if ((this.method === "GET" || this.method === "HEAD") && (hasExplicitBody || (isReq && input._hasBody))) {
         throw new TypeError("Request with GET/HEAD method cannot have body.");
       }
 
       if (hasExplicitBody) {
-        if (init.body instanceof FormData) {
+        if (init.body instanceof ReadableStream) {
+          this._hasBody = true;
+          this._stream = checkStream(init.body);
+          this._bytes = null;
+        } else if (init.body instanceof FormData) {
           const serialized = serializeMultipart(init.body);
           this._hasBody = true;
           this._bytes = serialized.body;
@@ -1051,12 +1072,27 @@
         }
       } else if (isReq && input._hasBody) {
         this._hasBody = true;
-        this._bytes = new Uint8Array(input._bytes);
+        checkBody(input);
+        if (input._stream || input._bodyStream) {
+          const reader = input.body.getReader();
+          this._stream = new ReadableStream({
+            async pull(controller) {
+              const part = await reader.read();
+              if (part.done) controller.close();
+              else controller.enqueue(part.value);
+            },
+            cancel(reason) { return reader.cancel(reason); },
+          }, {highWaterMark: 0});
+          this._bytes = null;
+        } else {
+          this._bytes = input._bytes;
+        }
+        input._used = true;
       } else {
         this._hasBody = false;
         this._bytes = EMPTY_BYTES;
       }
-      this.bodyUsed = false;
+      this._used = false;
     }
 
     get headers() {
@@ -1079,14 +1115,18 @@
     }
 
     async text() {
-      this.bodyUsed = true;
-      return utf8Decode(this._bytes);
+      return utf8Decode(await consumeBody(this));
+    }
+
+    get bodyUsed() {
+      return bodyUsed(this);
     }
 
     get body() {
       if (!this._hasBody) {
         return null;
       }
+      if (this._stream) return this._stream;
       if (!this._bodyStream) {
         this._bodyStream = makeBodyStream(this);
       }
@@ -1103,8 +1143,7 @@
     }
 
     async bytes() {
-      this.bodyUsed = true;
-      return new Uint8Array(this._bytes);
+      return new Uint8Array(await consumeBody(this));
     }
 
     async arrayBuffer() {
@@ -1125,7 +1164,13 @@
     }
 
     clone() {
-      return new Request(this);
+      checkBody(this);
+      if (this._stream) {
+        const [left, right] = this._stream.tee();
+        this._stream = left;
+        return new Request(this, {body: right});
+      }
+      return new Request(this, {body: this._hasBody ? this._bytes : null});
     }
   }
 

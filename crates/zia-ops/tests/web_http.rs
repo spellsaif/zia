@@ -477,3 +477,65 @@ fn response_and_request_body_preserve_bytes_and_reader() {
         ]
     );
 }
+
+#[test]
+fn body_consumption_locking_and_cloning() {
+    let (mut rt, out) = new_test_runtime();
+    rt.eval_script(
+        r#"
+        (async () => {
+          function assert(ok) { if (!ok) throw new Error("body assertion failed"); }
+          async function rejects(fn) {
+            try { await fn(); } catch (e) { if (e instanceof TypeError) return; throw e; }
+            throw new Error("expected TypeError");
+          }
+          for (const status of [204, 205, 304]) {
+            await rejects(() => new Response("", {status}));
+            assert(new Response(null, {status}).body === null);
+          }
+          const empty = new Response(null);
+          await empty.text();
+          assert(!empty.bodyUsed && (await empty.bytes()).length === 0);
+          const url = "http://localhost/";
+          for (const make of [b => new Response(b), b => new Request(url, {method:"POST", body:b})]) {
+            const b = make("hello");
+            const copy = b.clone();
+            assert(await b.text() === "hello" && b.bodyUsed);
+            await rejects(() => b.bytes());
+            await rejects(() => b.clone());
+            assert((await b.body.getReader().read()).done);
+            assert(await copy.text() === "hello");
+            const owner = make("locked");
+            const reader = owner.body.getReader();
+            assert(!owner.bodyUsed);
+            await rejects(() => owner.text());
+            await rejects(() => owner.clone());
+            reader.releaseLock();
+            assert(await owner.text() === "locked");
+            const canceled = make("unused");
+            await canceled.body.cancel();
+            assert(canceled.bodyUsed);
+            await rejects(() => canceled.text());
+            const streamed = make(new ReadableStream({
+              start(c) { c.enqueue(new Uint8Array([65])); c.close(); }
+            }));
+            const other = streamed.clone();
+            assert(await streamed.text() === "A" && await other.text() === "A");
+            await rejects(() => streamed.text());
+            const read = make("read");
+            const r = read.body.getReader();
+            await r.read();
+            r.releaseLock();
+            assert(read.bodyUsed);
+            await rejects(() => read.text());
+          }
+          const original = new Request(url, {method:"POST", body:"moved"});
+          const moved = new Request(original);
+          assert(original.bodyUsed && await moved.text() === "moved");
+          console.log("body-contracts-ok");
+        })();
+        "#,
+    )
+    .unwrap();
+    assert_eq!(out.stdout(), vec!["body-contracts-ok"]);
+}
