@@ -82,6 +82,7 @@
       if (s === null) {
         return Promise.reject(new TypeError("Reader has released its lock"));
       }
+      s._disturbed = true;
       if (s._state === "errored") {
         return Promise.reject(s._storedError);
       }
@@ -136,6 +137,7 @@
         queuingStrategy && typeof queuingStrategy.size === "function"
           ? queuingStrategy.size
           : null;
+      this._disturbed = false;
       this._state = "readable";
       this._storedError = undefined;
       this._queue = [];
@@ -247,6 +249,7 @@
     }
 
     _cancelInternal(reason) {
+      this._disturbed = true;
       if (this._state === "closed") {
         return Promise.resolve(undefined);
       }
@@ -762,12 +765,11 @@
     let emitted = false;
     const stream = new ReadableStream({
       pull(controller) {
-        if (emitted) {
+        if (emitted || owner._used) {
           controller.close();
           return;
         }
         emitted = true;
-        owner.bodyUsed = true;
         const bytes = owner._ensureBytes();
         if (bytes.byteLength > 0) {
           controller.enqueue(new Uint8Array(bytes));
@@ -777,7 +779,7 @@
       cancel() {
         emitted = true;
       },
-    });
+    }, {highWaterMark: 0});
     stream[INTERNAL_BODY_OWNER] = owner;
     return stream;
   }

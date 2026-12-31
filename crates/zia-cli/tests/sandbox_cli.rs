@@ -306,7 +306,10 @@ fn imported_modules_require_read_permission_even_beside_the_entry() {
                 assert!(run.status.success(), "{run:?}");
                 assert_eq!(output.trim(), "42");
             } else {
-                assert!(!run.status.success() || output.trim() == "denied", "{run:?}");
+                assert!(
+                    !run.status.success() || output.trim() == "denied",
+                    "{run:?}"
+                );
                 assert!(!output.contains("42"));
             }
         }
