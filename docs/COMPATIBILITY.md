@@ -24,7 +24,7 @@ Installed in an isolated temp project and executed with `target/release/zia run`
 
 ## Currently Implemented Web Standards
 
-- `URL`, `URLSearchParams`, `Headers` (incl. `getSetCookie()`), `Request`, `Response` (incl. `.blob()`, `.formData()`), `fetch()` (`http://` & `https://`)
+- `URL`, `URLSearchParams`, `Headers` (incl. `getSetCookie()`), `Request`, `Response` (incl. `.blob()`, `.formData()`), `fetch()` (`http://` & `https://`, streaming pull-based `ReadableStream` response bodies with mid-stream `AbortSignal` support)
 - `TextEncoder`, `TextDecoder`, `atob`, `btoa`, `performance.now()`, `structuredClone`
 - `AbortController`, `AbortSignal`, `DOMException` (with in-flight `fetch()` cancellation); `Event`, `EventTarget`, `CustomEvent` (standalone targets, no DOM tree)
 - `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoderStream`, `TextDecoderStream` (plus chunked HTTP/1.1 & native HTTP/2 streaming in `Zia.serve`)
@@ -35,7 +35,6 @@ Installed in an isolated temp project and executed with `target/release/zia run`
 ## Known Gaps / Post-`v0.1.0`
 
 - Browser DOM event propagation and global error-event reporting are not implemented.
-- Streaming outbound `fetch()` response bodies (currently buffered)
 - `TextDecoder` supports UTF-8 labels only; legacy encodings and UTF-16 decoding are not implemented.
 - `crypto.subtle` `RSA` and `AES-192-GCM`
 - `new Worker` (blocked on upstream `lumen` lacking an execution interrupt/cancel hook)

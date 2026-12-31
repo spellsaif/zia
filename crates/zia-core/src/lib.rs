@@ -55,10 +55,11 @@ pub use crypto::{
     import_asym_key, pbkdf2_derive_bits, AsymKeyMaterial,
 };
 pub use event_loop::{
-    cancel_fetch, cancel_timer, close_http_server, connect_ws_client, create_deferred,
-    reply_http_request, reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
-    reply_http_stream_start, schedule_timer, settle_promise_after, spawn_fetch_http,
-    spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
+    cancel_fetch, cancel_timer, close_fetch_body, close_http_server, connect_ws_client,
+    create_deferred, fetch_read_chunk, reply_http_request, reply_http_stream_abort,
+    reply_http_stream_chunk, reply_http_stream_close, reply_http_stream_start, schedule_timer,
+    settle_promise_after, spawn_fetch_http, spawn_fetch_stream, spawn_read_file,
+    spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
     take_http_request_headers, upgrade_http_to_ws, ws_buffered_amount, ws_close, ws_send_binary,
     ws_send_text, HttpDispatcher, HttpRequestId, ServerId, TimerId, WsDispatcher,
 };

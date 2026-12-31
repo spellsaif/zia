@@ -10,15 +10,15 @@ use std::time::Duration;
 
 use zia_core::{
     aes_gcm_decrypt, aes_gcm_encrypt, asym_sign, asym_verify, bind_reuseport_listener,
-    cancel_fetch, cancel_timer, close_http_server, connect_ws_client, create_deferred,
-    digest_bytes, fill_random_bytes, generate_asym_key, hkdf_derive_bits, hmac_sign, hmac_verify,
-    import_asym_key, load_tls_acceptor_from_paths, normalize_tls_domain, pbkdf2_derive_bits,
-    reply_http_request, reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
-    reply_http_stream_start, schedule_timer, spawn_fetch_http, spawn_read_file,
-    spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
-    take_http_request_headers, upgrade_http_to_ws, ws_buffered_amount, ws_close, ws_send_binary,
-    ws_send_text, ConsoleState, Ctx, HttpRequestId, HttpResponse, MonotonicClock, Permissions,
-    PromiseId, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo, WsId,
+    cancel_fetch, cancel_timer, close_fetch_body, close_http_server, connect_ws_client,
+    create_deferred, digest_bytes, fetch_read_chunk, fill_random_bytes, generate_asym_key,
+    hkdf_derive_bits, hmac_sign, hmac_verify, import_asym_key, load_tls_acceptor_from_paths,
+    normalize_tls_domain, pbkdf2_derive_bits, reply_http_request, reply_http_stream_abort,
+    reply_http_stream_chunk, reply_http_stream_close, reply_http_stream_start, schedule_timer,
+    spawn_fetch_stream, spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file,
+    start_http_server, take_http_request_headers, upgrade_http_to_ws, ws_buffered_amount, ws_close,
+    ws_send_binary, ws_send_text, ConsoleState, Ctx, HttpRequestId, HttpResponse, MonotonicClock,
+    Permissions, PromiseId, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo, WsId,
 };
 
 /// Upper bound for timer delays so floating-point extremes never panic `Duration`.
@@ -102,7 +102,9 @@ pub fn install_core(rt: &mut Runtime) {
     let dispatcher = eval_snap_value!(rt, "serve");
     rt.set_http_dispatcher(dispatcher);
 
-    rt.define_global("__ziaFetch", 4, zia_fetch);
+    rt.define_global("__ziaFetchStream", 4, zia_fetch_stream);
+    rt.define_global("__ziaFetchReadChunk", 1, zia_fetch_read_chunk);
+    rt.define_global("__ziaFetchClose", 1, zia_fetch_close);
     rt.define_global("__ziaFetchCancel", 1, zia_fetch_cancel);
     eval_snap!(rt, "fetch");
 
@@ -716,7 +718,7 @@ fn zia_http_fail(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
     Ok(Value::Undefined)
 }
 
-fn zia_fetch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn zia_fetch_stream(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     // Phase 1 (JS world): coerce URL, method, headers, and owned body bytes.
     let raw_url = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
     let parsed = url::Url::parse(&raw_url)
@@ -794,7 +796,7 @@ fn zia_fetch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     let addr = format!("{host}:{port}");
 
     let (id, promise) = create_deferred(ctx)?;
-    spawn_fetch_http(
+    spawn_fetch_stream(
         ctx,
         id,
         addr,
@@ -806,6 +808,32 @@ fn zia_fetch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         tls_domain,
     );
     Ok(ctx.make_array(vec![Value::Num(id as f64), promise]))
+}
+
+fn zia_fetch_read_chunk(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let raw_id = args
+        .first()
+        .map(|v| ctx.coerce_number(v))
+        .transpose()?
+        .unwrap_or(f64::NAN);
+    if !raw_id.is_finite() || raw_id < 0.0 {
+        return Err(ctx.make_error("TypeError", "Invalid fetch body handle"));
+    }
+    let (promise_id, promise) = create_deferred(ctx)?;
+    fetch_read_chunk(ctx, raw_id as PromiseId, promise_id);
+    Ok(promise)
+}
+
+fn zia_fetch_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let raw_id = args
+        .first()
+        .map(|v| ctx.coerce_number(v))
+        .transpose()?
+        .unwrap_or(f64::NAN);
+    if !raw_id.is_finite() || raw_id < 0.0 {
+        return Ok(Value::Bool(false));
+    }
+    Ok(Value::Bool(close_fetch_body(ctx, raw_id as PromiseId)))
 }
 
 fn zia_fetch_cancel(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {

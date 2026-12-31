@@ -327,3 +327,123 @@ fn fetch_chunked_completes_without_eof() {
     assert_eq!(out.stdout(), vec!["200 hello world"]);
     server.join().unwrap();
 }
+
+#[test]
+fn fetch_streams_chunks_incrementally_before_response_ends() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0; 1024];
+        let _ = socket.read(&mut buf).unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nchunk1\r\n")
+            .unwrap();
+        socket.flush().unwrap();
+        thread::sleep(std::time::Duration::from_millis(250));
+        socket.write_all(b"6\r\nchunk2\r\n0\r\n\r\n").unwrap();
+        socket.flush().unwrap();
+    });
+
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.eval_script(&format!(
+        r#"
+        (async () => {{
+            const t0 = performance.now();
+            const res = await fetch("http://127.0.0.1:{port}/sse");
+            const reader = res.body.getReader();
+            const dec = new TextDecoder();
+            const first = await reader.read();
+            const dt1 = performance.now() - t0;
+            const second = await reader.read();
+            const dt2 = performance.now() - t0;
+            const end = await reader.read();
+            console.log(
+                "first:" + dec.decode(first.value),
+                "second:" + dec.decode(second.value),
+                "done:" + end.done,
+                "early:" + (dt1 < 150),
+                "gap:" + (dt2 - dt1 >= 150)
+            );
+        }})();
+        "#
+    ))
+    .expect("streaming fetch should succeed");
+
+    server.join().unwrap();
+    assert_eq!(
+        out.stdout(),
+        vec!["first:chunk1 second:chunk2 done:true early:true gap:true"]
+    );
+}
+
+#[test]
+fn fetch_stream_cancel_and_mid_body_abort() {
+    // 1. reader.cancel() returns promptly while server keeps socket open.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server1 = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0; 1024];
+        let _ = socket.read(&mut buf).unwrap();
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n");
+        let _ = socket.flush();
+        thread::sleep(std::time::Duration::from_millis(600));
+    });
+
+    let start = std::time::Instant::now();
+    let (mut rt1, out1) = new_runtime(Permissions::unrestricted());
+    rt1.eval_script(&format!(
+        r#"
+        (async () => {{
+            const res = await fetch("http://127.0.0.1:{port}/cancel");
+            const reader = res.body.getReader();
+            const c = await reader.read();
+            await reader.cancel("done");
+            console.log("cancel:" + new TextDecoder().decode(c.value));
+        }})();
+        "#
+    ))
+    .expect("reader.cancel should succeed");
+    assert!(start.elapsed() < std::time::Duration::from_millis(400));
+    assert_eq!(out1.stdout(), vec!["cancel:first"]);
+    server1.join().unwrap();
+
+    // 2. AbortController.abort() mid-stream rejects the pending read promptly.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let server2 = thread::spawn(move || {
+        let (mut socket, _) = listener2.accept().unwrap();
+        let mut buf = [0; 1024];
+        let _ = socket.read(&mut buf).unwrap();
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+        let _ = socket.flush();
+        thread::sleep(std::time::Duration::from_millis(600));
+    });
+
+    let start2 = std::time::Instant::now();
+    let (mut rt2, out2) = new_runtime(Permissions::unrestricted());
+    rt2.eval_script(&format!(
+        r#"
+        (async () => {{
+            const ac = new AbortController();
+            const res = await fetch("http://127.0.0.1:{port2}/abort", {{ signal: ac.signal }});
+            const reader = res.body.getReader();
+            const first = await reader.read();
+            setTimeout(() => ac.abort("stop"), 30);
+            try {{
+                await reader.read();
+                console.log("unexpected-read");
+            }} catch (err) {{
+                console.log("aborted:" + new TextDecoder().decode(first.value) + ":" + String(err));
+            }}
+        }})();
+        "#
+    ))
+    .expect("mid-stream abort should settle cleanly");
+    assert!(start2.elapsed() < std::time::Duration::from_millis(400));
+    assert_eq!(out2.stdout(), vec!["aborted:hello:stop"]);
+    server2.join().unwrap();
+}
