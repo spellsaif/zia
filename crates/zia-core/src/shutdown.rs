@@ -200,7 +200,7 @@ extern "system" {
 #[cfg(windows)]
 extern "system" fn handle_windows_ctrl(ctrl_type: u32) -> i32 {
     // CTRL_C_EVENT = 0, CTRL_BREAK_EVENT = 1, CTRL_CLOSE_EVENT = 2
-    if !matches!(ctrl_type, 0 | 1 | 2) {
+    if !matches!(ctrl_type, 0..=2) {
         return 0;
     }
     let prev = WIN_SIGNAL_COUNT.fetch_add(1, Ordering::AcqRel);
