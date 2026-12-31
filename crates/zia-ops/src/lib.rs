@@ -9,11 +9,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use zia_core::{
-    bind_reuseport_listener, cancel_fetch, cancel_timer, close_http_server, create_deferred,
-    digest_bytes, fill_random_bytes, hmac_sign, hmac_verify, load_tls_acceptor_from_paths,
-    normalize_tls_domain, reply_http_request, reply_http_stream_abort, reply_http_stream_chunk,
-    reply_http_stream_close, reply_http_stream_start, schedule_timer, spawn_fetch_http,
-    spawn_read_file, spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
+    asym_sign, asym_verify, bind_reuseport_listener, cancel_fetch, cancel_timer, close_http_server,
+    create_deferred, digest_bytes, fill_random_bytes, generate_asym_key, hmac_sign, hmac_verify,
+    import_asym_key, load_tls_acceptor_from_paths, normalize_tls_domain, reply_http_request,
+    reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
+    reply_http_stream_start, schedule_timer, spawn_fetch_http, spawn_read_file,
+    spawn_read_text_file, spawn_stat, spawn_write_file, start_http_server,
     take_http_request_headers, ConsoleState, Ctx, HttpRequestId, HttpResponse, MonotonicClock,
     Permissions, PromiseId, Runtime, ServerId, SharedKv, TimerId, Value, WorkerInfo,
 };
@@ -141,6 +142,10 @@ pub fn install_core(rt: &mut Runtime) {
     rt.define_global("__ziaSubtleDigest", 2, zia_subtle_digest);
     rt.define_global("__ziaHmacSign", 3, zia_hmac_sign);
     rt.define_global("__ziaHmacVerify", 4, zia_hmac_verify);
+    rt.define_global("__ziaAsymGenerateKey", 2, zia_asym_generate_key);
+    rt.define_global("__ziaAsymImportKey", 5, zia_asym_import_key);
+    rt.define_global("__ziaAsymSign", 7, zia_asym_sign);
+    rt.define_global("__ziaAsymVerify", 6, zia_asym_verify);
     rt.eval_bootstrap(include_str!("web_apis.js"))
         .expect("web_apis.js bootstrap must execute cleanly");
 }
@@ -1013,5 +1018,77 @@ fn zia_hmac_verify(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
     let sig = extract_view_bytes(ctx, args.get(2), "crypto.subtle.verify")?;
     let data = extract_view_bytes(ctx, args.get(3), "crypto.subtle.verify")?;
     let ok = hmac_verify(&hash, &key, &sig, &data).map_err(|msg| ctx.make_error("Error", msg))?;
+    Ok(Value::Bool(ok))
+}
+
+fn pack_asym_key(ctx: &mut Ctx, mat: zia_core::AsymKeyMaterial) -> Result<Value, Value> {
+    let pub_raw = ctx.make_uint8array_fast(&mat.public_raw)?;
+    let pkcs8 = ctx.make_uint8array_fast(&mat.pkcs8)?;
+    let priv_d = ctx.make_uint8array_fast(&mat.private_d)?;
+    Ok(ctx.make_array(vec![pub_raw, pkcs8, priv_d]))
+}
+
+fn zia_asym_generate_key(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let alg = ctx
+        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
+        .to_string();
+    let curve = ctx
+        .coerce_string(args.get(1).unwrap_or(&Value::Str("".into())))?
+        .to_string();
+    let mat = generate_asym_key(&alg, &curve).map_err(|msg| ctx.make_error("Error", msg))?;
+    pack_asym_key(ctx, mat)
+}
+
+fn zia_asym_import_key(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let alg = ctx
+        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
+        .to_string();
+    let curve = ctx
+        .coerce_string(args.get(1).unwrap_or(&Value::Str("".into())))?
+        .to_string();
+    let format = ctx
+        .coerce_string(args.get(2).unwrap_or(&Value::Undefined))?
+        .to_string();
+    let data = extract_view_bytes(ctx, args.get(3), "crypto.subtle.importKey")?;
+    let extra_pub = extract_view_bytes(ctx, args.get(4), "crypto.subtle.importKey")?;
+    let mat = import_asym_key(&alg, &curve, &format, &data, &extra_pub)
+        .map_err(|msg| ctx.make_error("Error", msg))?;
+    pack_asym_key(ctx, mat)
+}
+
+fn zia_asym_sign(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let alg = ctx
+        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
+        .to_string();
+    let curve = ctx
+        .coerce_string(args.get(1).unwrap_or(&Value::Str("".into())))?
+        .to_string();
+    let hash = ctx
+        .coerce_string(args.get(2).unwrap_or(&Value::Str("".into())))?
+        .to_string();
+    let pkcs8 = extract_view_bytes(ctx, args.get(3), "crypto.subtle.sign")?;
+    let priv_d = extract_view_bytes(ctx, args.get(4), "crypto.subtle.sign")?;
+    let pub_raw = extract_view_bytes(ctx, args.get(5), "crypto.subtle.sign")?;
+    let data = extract_view_bytes(ctx, args.get(6), "crypto.subtle.sign")?;
+    let sig = asym_sign(&alg, &curve, &hash, &pkcs8, &priv_d, &pub_raw, &data)
+        .map_err(|msg| ctx.make_error("Error", msg))?;
+    ctx.make_uint8array_fast(&sig)
+}
+
+fn zia_asym_verify(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let alg = ctx
+        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
+        .to_string();
+    let curve = ctx
+        .coerce_string(args.get(1).unwrap_or(&Value::Str("".into())))?
+        .to_string();
+    let hash = ctx
+        .coerce_string(args.get(2).unwrap_or(&Value::Str("".into())))?
+        .to_string();
+    let pub_raw = extract_view_bytes(ctx, args.get(3), "crypto.subtle.verify")?;
+    let sig = extract_view_bytes(ctx, args.get(4), "crypto.subtle.verify")?;
+    let data = extract_view_bytes(ctx, args.get(5), "crypto.subtle.verify")?;
+    let ok = asym_verify(&alg, &curve, &hash, &pub_raw, &sig, &data)
+        .map_err(|msg| ctx.make_error("Error", msg))?;
     Ok(Value::Bool(ok))
 }

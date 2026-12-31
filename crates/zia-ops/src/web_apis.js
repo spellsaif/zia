@@ -3,10 +3,18 @@
   const nativeDigest = globalThis.__ziaSubtleDigest;
   const nativeHmacSign = globalThis.__ziaHmacSign;
   const nativeHmacVerify = globalThis.__ziaHmacVerify;
+  const nativeAsymGenerateKey = globalThis.__ziaAsymGenerateKey;
+  const nativeAsymImportKey = globalThis.__ziaAsymImportKey;
+  const nativeAsymSign = globalThis.__ziaAsymSign;
+  const nativeAsymVerify = globalThis.__ziaAsymVerify;
   delete globalThis.__ziaPerfNow;
   delete globalThis.__ziaSubtleDigest;
   delete globalThis.__ziaHmacSign;
   delete globalThis.__ziaHmacVerify;
+  delete globalThis.__ziaAsymGenerateKey;
+  delete globalThis.__ziaAsymImportKey;
+  delete globalThis.__ziaAsymSign;
+  delete globalThis.__ziaAsymVerify;
 
   const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const B64_MAP = new Int16Array(128);
@@ -88,6 +96,24 @@
     return out;
   }
 
+  function bytesToB64Url(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.byteLength; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function b64UrlToBytes(str) {
+    const std = String(str).replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(std);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
   function toBytes(data) {
     if (data instanceof Uint8Array) {
       return data;
@@ -109,11 +135,38 @@
     return "";
   }
 
-  const KEY_BYTES = Symbol("zia.cryptoKeyBytes");
+  function hmacHashToJwkAlg(hash) {
+    if (hash === "SHA-256") return "HS256";
+    if (hash === "SHA-384") return "HS384";
+    if (hash === "SHA-512") return "HS512";
+    return "";
+  }
+
+  function hmacHashDefaultBytes(hash) {
+    if (hash === "SHA-256") return 32;
+    if (hash === "SHA-384") return 48;
+    if (hash === "SHA-512") return 64;
+    return 32;
+  }
+
+  function ecdsaCurveSize(curve) {
+    if (curve === "P-256") return 32;
+    if (curve === "P-384") return 48;
+    return 0;
+  }
+
+  function ecdsaCurveToJwkAlg(curve) {
+    if (curve === "P-256") return "ES256";
+    if (curve === "P-384") return "ES384";
+    return "";
+  }
+
+  const EMPTY_BYTES = new Uint8Array(0);
+  const KEY_DATA = Symbol("zia.cryptoKeyData");
   const INTERNAL_KEY = Symbol("zia.cryptoKeyInternal");
 
   class CryptoKey {
-    constructor(token, type, extractable, algorithm, usages, raw) {
+    constructor(token, type, extractable, algorithm, usages, data) {
       if (token !== INTERNAL_KEY) {
         throw new TypeError("Illegal constructor");
       }
@@ -121,7 +174,7 @@
       this.extractable = Boolean(extractable);
       this.algorithm = algorithm;
       this.usages = usages;
-      this[KEY_BYTES] = raw;
+      this[KEY_DATA] = data;
     }
   }
 
@@ -137,63 +190,354 @@
       }
     },
 
-    async importKey(format, keyData, algorithm, extractable, keyUsages) {
-      if (format !== "raw") {
-        throw makeDomError("NotSupportedError", `Unsupported key format: ${format}`);
-      }
+    async generateKey(algorithm, extractable, keyUsages) {
       const name = algoName(algorithm);
-      if (name !== "HMAC") {
-        throw makeDomError("NotSupportedError", `Unsupported key algorithm: ${name}`);
-      }
-      const hash = algoName(algorithm.hash);
-      if (hash !== "SHA-256" && hash !== "SHA-384" && hash !== "SHA-512") {
-        throw makeDomError("NotSupportedError", `Unsupported HMAC hash: ${hash}`);
-      }
-      const raw = new Uint8Array(toBytes(keyData));
       const usages = Array.isArray(keyUsages) ? keyUsages.slice() : [];
-      return new CryptoKey(
-        INTERNAL_KEY,
-        "secret",
-        extractable,
-        { name: "HMAC", hash: { name: hash } },
-        usages,
-        raw
-      );
+      if (name === "HMAC") {
+        const hash = algoName(algorithm.hash);
+        if (hash !== "SHA-256" && hash !== "SHA-384" && hash !== "SHA-512") {
+          throw makeDomError("NotSupportedError", `Unsupported HMAC hash: ${hash}`);
+        }
+        const byteLen =
+          algorithm.length !== undefined
+            ? Math.ceil(Number(algorithm.length) / 8)
+            : hmacHashDefaultBytes(hash);
+        if (!Number.isInteger(byteLen) || byteLen <= 0 || byteLen > 1024) {
+          throw makeDomError("OperationError", `Invalid HMAC key length: ${algorithm.length}`);
+        }
+        const raw = new Uint8Array(byteLen);
+        globalThis.crypto.getRandomValues(raw);
+        return new CryptoKey(
+          INTERNAL_KEY,
+          "secret",
+          extractable,
+          { name: "HMAC", hash: { name: hash }, length: byteLen * 8 },
+          usages,
+          { raw }
+        );
+      }
+
+      if (name === "ECDSA") {
+        const curve = String(algorithm.namedCurve || "");
+        if (curve !== "P-256" && curve !== "P-384") {
+          throw makeDomError("NotSupportedError", `Unsupported ECDSA curve: ${curve}`);
+        }
+        const [pubRaw, pkcs8, privD] = nativeAsymGenerateKey("ECDSA", curve);
+        const algObj = { name: "ECDSA", namedCurve: curve };
+        const privUsages = usages.filter((u) => u === "sign");
+        const pubUsages = usages.filter((u) => u === "verify");
+        return {
+          publicKey: new CryptoKey(INTERNAL_KEY, "public", true, algObj, pubUsages, {
+            pubRaw,
+            pkcs8: EMPTY_BYTES,
+            privD: EMPTY_BYTES,
+          }),
+          privateKey: new CryptoKey(INTERNAL_KEY, "private", extractable, algObj, privUsages, {
+            pubRaw,
+            pkcs8,
+            privD,
+          }),
+        };
+      }
+
+      if (name === "ED25519") {
+        const [pubRaw, pkcs8, privD] = nativeAsymGenerateKey("ED25519", "");
+        const algObj = { name: "Ed25519" };
+        const privUsages = usages.filter((u) => u === "sign");
+        const pubUsages = usages.filter((u) => u === "verify");
+        return {
+          publicKey: new CryptoKey(INTERNAL_KEY, "public", true, algObj, pubUsages, {
+            pubRaw,
+            pkcs8: EMPTY_BYTES,
+            privD: EMPTY_BYTES,
+          }),
+          privateKey: new CryptoKey(INTERNAL_KEY, "private", extractable, algObj, privUsages, {
+            pubRaw,
+            pkcs8,
+            privD,
+          }),
+        };
+      }
+
+      throw makeDomError("NotSupportedError", `Unsupported generateKey algorithm: ${name}`);
+    },
+
+    async exportKey(format, key) {
+      if (!(key instanceof CryptoKey) || !key[KEY_DATA]) {
+        throw new TypeError("exportKey requires a valid CryptoKey");
+      }
+      if (!key.extractable) {
+        throw makeDomError("InvalidAccessError", "Key is not extractable");
+      }
+      const data = key[KEY_DATA];
+      const name = algoName(key.algorithm);
+
+      if (name === "HMAC") {
+        if (format === "raw") {
+          return new Uint8Array(data.raw).buffer;
+        }
+        if (format === "jwk") {
+          return {
+            kty: "oct",
+            k: bytesToB64Url(data.raw),
+            alg: hmacHashToJwkAlg(key.algorithm.hash.name),
+            ext: key.extractable,
+            key_ops: key.usages.slice(),
+          };
+        }
+        throw makeDomError("NotSupportedError", `Unsupported HMAC export format: ${format}`);
+      }
+
+      if (name === "ECDSA") {
+        const curve = key.algorithm.namedCurve;
+        const coordLen = ecdsaCurveSize(curve);
+        if (format === "raw") {
+          if (key.type !== "public") {
+            throw makeDomError("InvalidAccessError", "Cannot export private ECDSA key as raw");
+          }
+          return new Uint8Array(data.pubRaw).buffer;
+        }
+        if (format === "pkcs8") {
+          if (key.type !== "private" || !data.pkcs8 || data.pkcs8.byteLength === 0) {
+            throw makeDomError("InvalidAccessError", "PKCS#8 export requires a PKCS#8 private key");
+          }
+          return new Uint8Array(data.pkcs8).buffer;
+        }
+        if (format === "jwk") {
+          const x = bytesToB64Url(data.pubRaw.subarray(1, 1 + coordLen));
+          const y = bytesToB64Url(data.pubRaw.subarray(1 + coordLen, 1 + coordLen * 2));
+          const jwk = {
+            kty: "EC",
+            crv: curve,
+            x,
+            y,
+            alg: ecdsaCurveToJwkAlg(curve),
+            ext: key.extractable,
+            key_ops: key.usages.slice(),
+          };
+          if (key.type === "private") {
+            jwk.d = bytesToB64Url(data.privD);
+          }
+          return jwk;
+        }
+        throw makeDomError("NotSupportedError", `Unsupported ECDSA export format: ${format}`);
+      }
+
+      if (name === "ED25519") {
+        if (format === "raw") {
+          if (key.type !== "public") {
+            throw makeDomError("InvalidAccessError", "Cannot export private Ed25519 key as raw");
+          }
+          return new Uint8Array(data.pubRaw).buffer;
+        }
+        if (format === "pkcs8") {
+          if (key.type !== "private" || !data.pkcs8 || data.pkcs8.byteLength === 0) {
+            throw makeDomError("InvalidAccessError", "PKCS#8 export requires a private Ed25519 key");
+          }
+          return new Uint8Array(data.pkcs8).buffer;
+        }
+        if (format === "jwk") {
+          const jwk = {
+            kty: "OKP",
+            crv: "Ed25519",
+            x: bytesToB64Url(data.pubRaw),
+            ext: key.extractable,
+            key_ops: key.usages.slice(),
+          };
+          if (key.type === "private") {
+            jwk.d = bytesToB64Url(data.privD);
+          }
+          return jwk;
+        }
+        throw makeDomError("NotSupportedError", `Unsupported Ed25519 export format: ${format}`);
+      }
+
+      throw makeDomError("NotSupportedError", `Unsupported exportKey algorithm: ${name}`);
+    },
+
+    async importKey(format, keyData, algorithm, extractable, keyUsages) {
+      const name = algoName(algorithm);
+      const usages = Array.isArray(keyUsages) ? keyUsages.slice() : [];
+
+      if (name === "HMAC") {
+        const hash = algoName(algorithm.hash);
+        if (hash !== "SHA-256" && hash !== "SHA-384" && hash !== "SHA-512") {
+          throw makeDomError("NotSupportedError", `Unsupported HMAC hash: ${hash}`);
+        }
+        let raw;
+        if (format === "raw") {
+          raw = new Uint8Array(toBytes(keyData));
+        } else if (format === "jwk") {
+          if (!keyData || keyData.kty !== "oct" || typeof keyData.k !== "string") {
+            throw makeDomError("DataError", "Invalid HMAC JWK");
+          }
+          raw = b64UrlToBytes(keyData.k);
+        } else {
+          throw makeDomError("NotSupportedError", `Unsupported key format: ${format}`);
+        }
+        return new CryptoKey(
+          INTERNAL_KEY,
+          "secret",
+          extractable,
+          { name: "HMAC", hash: { name: hash }, length: raw.byteLength * 8 },
+          usages,
+          { raw }
+        );
+      }
+
+      if (name === "ECDSA") {
+        const curve = String(algorithm.namedCurve || "");
+        const coordLen = ecdsaCurveSize(curve);
+        if (coordLen === 0) {
+          throw makeDomError("NotSupportedError", `Unsupported ECDSA curve: ${curve}`);
+        }
+        const algObj = { name: "ECDSA", namedCurve: curve };
+        try {
+          if (format === "raw") {
+            const [pubRaw, pkcs8, privD] = nativeAsymImportKey("ECDSA", curve, "raw", toBytes(keyData), EMPTY_BYTES);
+            return new CryptoKey(INTERNAL_KEY, "public", extractable, algObj, usages, { pubRaw, pkcs8, privD });
+          }
+          if (format === "pkcs8") {
+            const [pubRaw, pkcs8, privD] = nativeAsymImportKey("ECDSA", curve, "pkcs8", toBytes(keyData), EMPTY_BYTES);
+            return new CryptoKey(INTERNAL_KEY, "private", extractable, algObj, usages, { pubRaw, pkcs8, privD });
+          }
+          if (format === "jwk") {
+            if (!keyData || keyData.kty !== "EC" || keyData.crv !== curve || !keyData.x || !keyData.y) {
+              throw makeDomError("DataError", "Invalid ECDSA JWK");
+            }
+            const x = b64UrlToBytes(keyData.x);
+            const y = b64UrlToBytes(keyData.y);
+            if (x.byteLength !== coordLen || y.byteLength !== coordLen) {
+              throw makeDomError("DataError", `Invalid ${curve} coordinate length in JWK`);
+            }
+            const sec1 = new Uint8Array(1 + coordLen * 2);
+            sec1[0] = 0x04;
+            sec1.set(x, 1);
+            sec1.set(y, 1 + coordLen);
+            if (typeof keyData.d === "string") {
+              const d = b64UrlToBytes(keyData.d);
+              const [pubRaw, pkcs8, privD] = nativeAsymImportKey("ECDSA", curve, "jwk-priv", d, sec1);
+              return new CryptoKey(INTERNAL_KEY, "private", extractable, algObj, usages, { pubRaw, pkcs8, privD });
+            }
+            const [pubRaw, pkcs8, privD] = nativeAsymImportKey("ECDSA", curve, "raw", sec1, EMPTY_BYTES);
+            return new CryptoKey(INTERNAL_KEY, "public", extractable, algObj, usages, { pubRaw, pkcs8, privD });
+          }
+        } catch (err) {
+          if (err && err.name === "DataError") throw err;
+          throw makeDomError("DataError", err && err.message ? err.message : String(err));
+        }
+        throw makeDomError("NotSupportedError", `Unsupported ECDSA key format: ${format}`);
+      }
+
+      if (name === "ED25519") {
+        const algObj = { name: "Ed25519" };
+        try {
+          if (format === "raw") {
+            const [pubRaw, pkcs8, privD] = nativeAsymImportKey("ED25519", "", "raw", toBytes(keyData), EMPTY_BYTES);
+            return new CryptoKey(INTERNAL_KEY, "public", extractable, algObj, usages, { pubRaw, pkcs8, privD });
+          }
+          if (format === "pkcs8") {
+            const [pubRaw, pkcs8, privD] = nativeAsymImportKey("ED25519", "", "pkcs8", toBytes(keyData), EMPTY_BYTES);
+            return new CryptoKey(INTERNAL_KEY, "private", extractable, algObj, usages, { pubRaw, pkcs8, privD });
+          }
+          if (format === "jwk") {
+            if (!keyData || keyData.kty !== "OKP" || keyData.crv !== "Ed25519" || !keyData.x) {
+              throw makeDomError("DataError", "Invalid Ed25519 JWK");
+            }
+            const x = b64UrlToBytes(keyData.x);
+            if (typeof keyData.d === "string") {
+              const d = b64UrlToBytes(keyData.d);
+              const [pubRaw, pkcs8, privD] = nativeAsymImportKey("ED25519", "", "jwk-priv", d, x);
+              return new CryptoKey(INTERNAL_KEY, "private", extractable, algObj, usages, { pubRaw, pkcs8, privD });
+            }
+            const [pubRaw, pkcs8, privD] = nativeAsymImportKey("ED25519", "", "raw", x, EMPTY_BYTES);
+            return new CryptoKey(INTERNAL_KEY, "public", extractable, algObj, usages, { pubRaw, pkcs8, privD });
+          }
+        } catch (err) {
+          if (err && err.name === "DataError") throw err;
+          throw makeDomError("DataError", err && err.message ? err.message : String(err));
+        }
+        throw makeDomError("NotSupportedError", `Unsupported Ed25519 key format: ${format}`);
+      }
+
+      throw makeDomError("NotSupportedError", `Unsupported key algorithm: ${name}`);
     },
 
     async sign(algorithm, key, data) {
       const name = algoName(algorithm);
-      if (name !== "HMAC") {
-        throw makeDomError("NotSupportedError", `Unsupported sign algorithm: ${name}`);
-      }
-      if (!(key instanceof CryptoKey) || !key[KEY_BYTES]) {
+      if (!(key instanceof CryptoKey) || !key[KEY_DATA]) {
         throw new TypeError("sign requires a valid CryptoKey");
       }
       if (!key.usages.includes("sign")) {
         throw makeDomError("InvalidAccessError", "Key does not support 'sign' usage");
       }
       const bytes = toBytes(data);
-      const out = nativeHmacSign(key.algorithm.hash.name, key[KEY_BYTES], bytes);
-      return out.buffer;
+      const kd = key[KEY_DATA];
+      if (name === "HMAC") {
+        const out = nativeHmacSign(key.algorithm.hash.name, kd.raw, bytes);
+        return out.buffer;
+      }
+      if (name === "ECDSA") {
+        if (key.type !== "private") {
+          throw makeDomError("InvalidAccessError", "ECDSA sign requires a private key");
+        }
+        const hash = algoName(algorithm.hash);
+        const out = nativeAsymSign(
+          "ECDSA",
+          key.algorithm.namedCurve,
+          hash,
+          kd.pkcs8,
+          kd.privD,
+          kd.pubRaw,
+          bytes
+        );
+        return out.buffer;
+      }
+      if (name === "ED25519") {
+        if (key.type !== "private") {
+          throw makeDomError("InvalidAccessError", "Ed25519 sign requires a private key");
+        }
+        const out = nativeAsymSign("ED25519", "", "", kd.pkcs8, kd.privD, kd.pubRaw, bytes);
+        return out.buffer;
+      }
+      throw makeDomError("NotSupportedError", `Unsupported sign algorithm: ${name}`);
     },
 
     async verify(algorithm, key, signature, data) {
       const name = algoName(algorithm);
-      if (name !== "HMAC") {
-        throw makeDomError("NotSupportedError", `Unsupported verify algorithm: ${name}`);
-      }
-      if (!(key instanceof CryptoKey) || !key[KEY_BYTES]) {
+      if (!(key instanceof CryptoKey) || !key[KEY_DATA]) {
         throw new TypeError("verify requires a valid CryptoKey");
       }
       if (!key.usages.includes("verify")) {
         throw makeDomError("InvalidAccessError", "Key does not support 'verify' usage");
       }
-      return nativeHmacVerify(
-        key.algorithm.hash.name,
-        key[KEY_BYTES],
-        toBytes(signature),
-        toBytes(data)
-      );
+      const kd = key[KEY_DATA];
+      const sigBytes = toBytes(signature);
+      const dataBytes = toBytes(data);
+      if (name === "HMAC") {
+        return nativeHmacVerify(key.algorithm.hash.name, kd.raw, sigBytes, dataBytes);
+      }
+      if (name === "ECDSA") {
+        if (key.type !== "public") {
+          throw makeDomError("InvalidAccessError", "ECDSA verify requires a public key");
+        }
+        const hash = algoName(algorithm.hash);
+        return nativeAsymVerify(
+          "ECDSA",
+          key.algorithm.namedCurve,
+          hash,
+          kd.pubRaw,
+          sigBytes,
+          dataBytes
+        );
+      }
+      if (name === "ED25519") {
+        if (key.type !== "public") {
+          throw makeDomError("InvalidAccessError", "Ed25519 verify requires a public key");
+        }
+        return nativeAsymVerify("ED25519", "", "", kd.pubRaw, sigBytes, dataBytes);
+      }
+      throw makeDomError("NotSupportedError", `Unsupported verify algorithm: ${name}`);
     },
   };
 

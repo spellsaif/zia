@@ -16,6 +16,7 @@ pub use lumen::fastalloc::ClassAlloc;
 pub use lumen::{Completion, Engine, ParseError};
 
 pub mod config;
+pub mod crypto;
 pub mod event_loop;
 pub mod h2_server;
 pub mod http;
@@ -26,6 +27,7 @@ pub mod shutdown;
 pub mod tls;
 
 pub use config::{strip_jsonc, ConfigError, JitMode, PermissionsConfig, ZiaConfig};
+pub use crypto::{asym_sign, asym_verify, generate_asym_key, import_asym_key, AsymKeyMaterial};
 pub use event_loop::{
     cancel_fetch, cancel_timer, close_http_server, create_deferred, reply_http_request,
     reply_http_stream_abort, reply_http_stream_chunk, reply_http_stream_close,
