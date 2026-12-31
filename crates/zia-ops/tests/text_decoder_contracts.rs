@@ -80,11 +80,11 @@ fn utf8_scalar_boundary_and_fast_path() {
 }
 
 #[test]
-fn utf8_probe_and_lazy_stream_contract() {
+fn utf8_view_and_stream_state_contract() {
     contract(
         r#"
         const d = new TextDecoder();
-        const eq = (a, b) => { if (a !== b) throw new Error("probe mismatch"); };
+        const eq = (a, b) => { if (a !== b) throw new Error("view or stream state mismatch"); };
         const raw = new Uint8Array([0, 65, 66, 0]);
         eq(d.decode(raw.subarray(1, 3)), "AB");
         eq(d.decode(new Uint16Array(raw.buffer, 0, 2)), "\u0000AB\u0000");
