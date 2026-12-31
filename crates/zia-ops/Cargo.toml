@@ -9,6 +9,9 @@ repository.workspace = true
 url.workspace = true
 zia-core.workspace = true
 
+[build-dependencies]
+lumen.workspace = true
+
 [dev-dependencies]
 bytes.workspace = true
 compio.workspace = true

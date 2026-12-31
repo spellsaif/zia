@@ -3033,6 +3033,7 @@ dependencies = [
  "compio",
  "h2",
  "http",
+ "lumen",
  "rcgen",
  "rustls",
  "tokio",
