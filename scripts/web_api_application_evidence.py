@@ -16,10 +16,12 @@ import time
 
 HONO_VERSION = "5.0.7"
 ROUNDS = 6
+RESULT_PREFIX = "ZIA_EVIDENCE_RESULT "
 JS = r"""
 import { Hono } from "hono";
 
 const mode = "__MODE__";
+let stage = "initializing Hono";
 const app = new Hono();
 const decoder = new TextDecoder();
 const payload = "Zia 日本語 😀 café ".repeat(220);
@@ -36,6 +38,7 @@ app.get("/delayed", async c => {
 });
 
 async function main() {
+  stage = "starting server";
   const server = Zia.serve({hostname:"127.0.0.1",port:0}, req => app.fetch(req));
   const url = "http://127.0.0.1:" + server.port;
   const requests = [];
@@ -61,11 +64,14 @@ async function main() {
       }
       await Promise.all([worker(), worker(), worker(), worker()]);
     }
+    stage = "echo warmup";
     await batch(20, false);
+    stage = "measured echo";
     const requestStart = performance.now();
     await batch(200, true);
     const requestElapsed = performance.now() - requestStart;
     if (mode === "event") {
+      stage = "in-flight cancellation";
       for (let i = 0; i < 20; i++) {
         const arrived = new Promise(resolve => { entered = resolve; });
         const complete = new Promise(resolve => { finished = resolve; });
@@ -82,9 +88,11 @@ async function main() {
         await complete;
       }
       // Ensure subsequent ordinary requests still work after cancellations.
+      stage = "post-cancellation echo";
       await batch(4, false);
     } else {
       // Identical aligned chunks for performance, split code points only for correctness.
+      stage = "stream decoding";
       const encoder = new TextEncoder();
       const pieces = ["Hello ", "日本語", " and ", "😀 café", "\n"];
       const bytes = pieces.map(piece => encoder.encode(piece));
@@ -103,16 +111,43 @@ async function main() {
       splitCorrect = d.decode(new Uint8Array([0xf0,0x9f]), {stream:true}) +
         d.decode(new Uint8Array([0x98,0x80]), {stream:true}) + d.decode() === "😀";
     }
-    console.log(JSON.stringify({requests,cancels,streams,splitCorrect,requestElapsed}));
+    return {requests,cancels,streams,splitCorrect,requestElapsed};
   } finally {
     server.close();
   }
 }
-await main();
+// Use an explicit promise chain rather than relying on top-level await
+// completion being observed by the CLI's module evaluator.
+main().then(
+  result => console.log("ZIA_EVIDENCE_RESULT " + JSON.stringify(result)),
+  error => {
+    console.error("fixture failed during " + stage + ": " + String(error));
+    console.log("ZIA_EVIDENCE_RESULT " + JSON.stringify({error:String(error),stage}));
+  }
+);
+"""
+
+PREFLIGHT = r"""
+__IMPORT__
+const handler = __HANDLER__;
+async function smoke() {
+  const server = Zia.serve({hostname:"127.0.0.1",port:0}, handler);
+  try {
+    const response = await fetch("http://127.0.0.1:" + server.port + "/ping");
+    if (response.status !== 200 || (await response.text()) !== "ok")
+      throw new Error("HTTP probe response mismatch");
+  } finally {
+    server.close();
+  }
+}
+smoke().then(
+  () => console.log('ZIA_EVIDENCE_RESULT {"ok":true}'),
+  error => console.log("ZIA_EVIDENCE_RESULT " + JSON.stringify({error:String(error)}))
+);
 """
 
 
-def sampled_run(binary, script, fixture):
+def sampled_run(binary, script, fixture, label):
     cmd = [binary, "run", "--sandbox", "--allow-net=127.0.0.1",
            "--allow-read=" + str(fixture), str(script)]
     start = time.perf_counter()
@@ -138,13 +173,27 @@ def sampled_run(binary, script, fixture):
     try:
         try:
             stdout, stderr = process.communicate(timeout=90)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             process.kill()
-            process.communicate()
-            raise RuntimeError("Zia fixture timed out")
+            stdout, stderr = process.communicate()
+            raise RuntimeError(
+                f"{label}/{script.name}: timed out; stdout={stdout[-4000:]!r}; "
+                f"stderr={stderr[-4000:]!r}"
+            ) from exc
+        context = (f"{label}/{script.name}: exit={process.returncode}; "
+                   f"stdout={stdout[-4000:]!r}; stderr={stderr[-4000:]!r}")
         if process.returncode:
-            raise RuntimeError(f"Zia exited {process.returncode}: {stderr[-4000:]}")
-        result = json.loads(stdout)
+            raise RuntimeError(context)
+        lines = [line[len(RESULT_PREFIX):] for line in stdout.splitlines()
+                 if line.startswith(RESULT_PREFIX)]
+        if len(lines) != 1:
+            raise RuntimeError(f"expected exactly one result marker; {context}")
+        try:
+            result = json.loads(lines[0])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"invalid result JSON; {context}") from exc
+        if not isinstance(result, dict) or "error" in result:
+            raise RuntimeError(f"fixture returned an error; {context}")
     finally:
         stop.set()
         thread.join()
@@ -192,14 +241,27 @@ def main():
         app = fixture / "app.js"
         app.write_text(JS.replace("__MODE__", args.mode), encoding="utf-8")
         startup = fixture / "startup.js"
-        startup.write_text('console.log(JSON.stringify({ok:true}));\n')
+        startup.write_text('console.log(\'ZIA_EVIDENCE_RESULT {"ok":true}\');\n')
+        direct_probe = fixture / "http_probe.js"
+        direct_probe.write_text(PREFLIGHT.replace("__IMPORT__", "").replace(
+            "__HANDLER__", 'req => new Response("ok")'))
+        hono_probe = fixture / "hono_probe.js"
+        hono_probe.write_text(PREFLIGHT.replace(
+            "__IMPORT__", 'import { Hono } from "hono";\n'
+            'const app = new Hono();\napp.get("/ping", c => c.text("ok"));'
+        ).replace("__HANDLER__", "req => app.fetch(req)"))
+        for label, binary in binaries:
+            for probe in (direct_probe, hono_probe):
+                print(f"preflight {label}/{probe.name}", flush=True)
+                if sampled_run(binary, probe, fixture, label).get("ok") is not True:
+                    raise ValueError(f"{label}/{probe.name}: preflight failed")
         for i in range(ROUNDS):
             order = binaries if i % 2 == 0 else list(reversed(binaries))
             for label, binary in order:
-                boot = sampled_run(binary, startup, fixture)
+                boot = sampled_run(binary, startup, fixture, label)
                 if boot.get("ok") is not True:
                     raise ValueError("startup fixture failed")
-                sample = sampled_run(binary, app, fixture)
+                sample = sampled_run(binary, app, fixture, label)
                 if len(sample["requests"]) != 200:
                     raise ValueError("unexpected request count")
                 if args.mode == "event" and len(sample["cancels"]) != 20:
