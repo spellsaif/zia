@@ -1610,3 +1610,36 @@ pub fn host_value_to_js(ctx: &mut Ctx, value: HostValue) -> Result<Value, Value>
         }
     }
 }
+
+#[cfg(test)]
+mod stream_capacity_tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::Context;
+
+    #[test]
+    fn producer_waits_until_consumer_releases_capacity() {
+        let body = HttpStreamBody::default();
+        assert!(body.push_chunk(vec![1]));
+        let mut waiting = Box::pin(body.push_chunk_wait(vec![2]));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        let mut read = Box::pin(body.next_chunk());
+        assert!(matches!(
+            read.as_mut().poll(&mut cx),
+            Poll::Ready(StreamChunk::Data(bytes)) if bytes == vec![1]
+        ));
+        assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(true)));
+    }
+
+    #[test]
+    fn abort_releases_waiting_producer_without_admitting_chunk() {
+        let body = HttpStreamBody::default();
+        assert!(body.push_chunk(vec![1]));
+        let mut waiting = Box::pin(body.push_chunk_wait(vec![2]));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        body.abort();
+        assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(false)));
+    }
+}
