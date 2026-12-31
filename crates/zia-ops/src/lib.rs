@@ -761,18 +761,8 @@ fn zia_fetch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     // Enforce sandbox permission BEFORE DNS resolution so denied hosts leak zero queries.
     check_net_perm(ctx, &host, port)?;
 
-    let addr = format!("{host}:{port}")
-        .to_socket_addrs()
-        .map_err(|err| {
-            ctx.make_error(
-                "TypeError",
-                format!("failed to resolve {host}:{port}: {err}"),
-            )
-        })?
-        .next()
-        .ok_or_else(|| {
-            ctx.make_error("TypeError", format!("no addresses found for {host}:{port}"))
-        })?;
+    // Preserve the authority as owned Rust data; Compio resolves it in the I/O task.
+    let addr = format!("{host}:{port}");
 
     let (id, promise) = create_deferred(ctx)?;
     spawn_fetch_http(
@@ -1154,11 +1144,8 @@ fn zia_ws_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     };
     // Enforce --allow-net BEFORE DNS resolution so denied hosts leak zero queries.
     check_net_perm(ctx, &host, port)?;
-    let addr = format!("{host}:{port}")
-        .to_socket_addrs()
-        .map_err(|err| ctx.make_error("Error", format!("failed to resolve {host}:{port}: {err}")))?
-        .next()
-        .ok_or_else(|| ctx.make_error("Error", format!("no addresses found for {host}:{port}")))?;
+    // DNS and connection happen on the Compio task, after the permission check.
+    let addr = format!("{host}:{port}");
     let ws_id = connect_ws_client(ctx, addr, host_header, path);
     Ok(Value::Num(ws_id as f64))
 }
