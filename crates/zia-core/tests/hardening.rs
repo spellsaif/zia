@@ -162,3 +162,13 @@ fn sandbox_permissions_reject_traversal_and_edge_paths() {
         );
     }
 }
+
+#[test]
+fn jsonc_preserves_unicode_and_rejects_incomplete_comments() {
+    let raw = r#"{"permissions":{"read":["日本語","café","हिन्दी 🚀","a\"/*字*/",],},/*é*/}"#;
+    let cfg = ZiaConfig::parse_jsonc(raw).unwrap();
+    assert_eq!(cfg.permissions.read, ["日本語", "café", "हिन्दी 🚀", "a\"/*字*/"]);
+    assert!(ZiaConfig::parse_jsonc("{} /* unfinished").is_err());
+    assert!(ZiaConfig::parse_jsonc("{} /*").is_err());
+    assert!(ZiaConfig::parse_jsonc(r#"{"jit":tr/**/ue}"#).is_err());
+}

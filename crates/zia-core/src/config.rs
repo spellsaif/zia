@@ -69,8 +69,13 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// Strips JSONC `//` line comments, `/* ... */` block comments, and trailing commas
-/// while preserving string literals and escape sequences.
+/// while preserving string literals and escape sequences. Returns the original input
+/// on an unterminated block comment. Use ZiaConfig::parse_jsonc for diagnostics.
 pub fn strip_jsonc(input: &str) -> String {
+    normalize_jsonc(input).unwrap_or_else(|_| input.to_owned())
+}
+
+fn normalize_jsonc(input: &str) -> Result<String, ConfigError> {
     let bytes = input.as_bytes();
     let mut no_comments = String::with_capacity(input.len());
     let mut i = 0;
@@ -78,7 +83,7 @@ pub fn strip_jsonc(input: &str) -> String {
     let mut escaped = false;
 
     while i < bytes.len() {
-        let ch = bytes[i] as char;
+        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
         if in_string {
             no_comments.push(ch);
             if escaped {
@@ -88,7 +93,7 @@ pub fn strip_jsonc(input: &str) -> String {
             } else if ch == '"' {
                 in_string = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
 
@@ -109,16 +114,20 @@ pub fn strip_jsonc(input: &str) -> String {
                 }
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            if i + 1 >= bytes.len() {
+                return Err(ConfigError {
+                    message: "unterminated block comment".into(),
+                });
+            }
+            no_comments.push(' ');
+            i += 2;
         } else {
-            // Preserve UTF-8 multi-byte characters outside strings verbatim.
-            let next = input[i..].chars().next().expect("valid utf-8 boundary");
-            no_comments.push(next);
-            i += next.len_utf8();
+            no_comments.push(ch);
+            i += ch.len_utf8();
         }
     }
 
-    strip_trailing_commas(&no_comments)
+    Ok(strip_trailing_commas(&no_comments))
 }
 
 fn strip_trailing_commas(input: &str) -> String {
@@ -171,7 +180,7 @@ fn strip_trailing_commas(input: &str) -> String {
 impl ZiaConfig {
     /// Parses a `zia.json` or `zia.jsonc` document from text.
     pub fn parse_jsonc(input: &str) -> Result<Self, ConfigError> {
-        let normalized = strip_jsonc(input);
+        let normalized = normalize_jsonc(input)?;
         serde_json::from_str(&normalized).map_err(|err| ConfigError {
             message: err.to_string(),
         })
