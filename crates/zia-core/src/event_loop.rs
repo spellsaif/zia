@@ -360,6 +360,7 @@ pub enum AsyncCommand {
         addr: String,
         host_header: String,
         path: String,
+        tls: Option<(TlsConnector, String)>,
         sender: Rc<WsSender>,
     },
 }
@@ -1248,58 +1249,12 @@ pub fn spawn_command(
             addr,
             host_header,
             path,
+            tls,
             sender,
         } => {
             io_rt
                 .spawn(async move {
-                    let key = match if crate::http::valid_target(&host_header) && crate::http::valid_target(&path) {
-                        generate_client_key()
-                    } else {
-                        Err("invalid WebSocket request target".to_string())
-                    } {
-                        Ok(k) => k,
-                        Err(msg) => {
-                            queue.push_stream_event(CompletionEvent::WsEvent {
-                                ws_id,
-                                event: WsEvent::Error(msg.clone()),
-                            });
-                            queue.push(CompletionEvent::WsEvent {
-                                ws_id,
-                                event: WsEvent::Close {
-                                    code: 1006,
-                                    reason: msg,
-                                    was_clean: false,
-                                },
-                            });
-                            return;
-                        }
-                    };
-                    let mut stream = match compio::net::TcpStream::connect(addr.as_str()).await {
-                        Ok(s) => s,
-                        Err(err) => {
-                            let msg = format!("WebSocket connect to {addr} failed: {err}");
-                            queue.push_stream_event(CompletionEvent::WsEvent {
-                                ws_id,
-                                event: WsEvent::Error(msg.clone()),
-                            });
-                            queue.push(CompletionEvent::WsEvent {
-                                ws_id,
-                                event: WsEvent::Close {
-                                    code: 1006,
-                                    reason: msg,
-                                    was_clean: false,
-                                },
-                            });
-                            return;
-                        }
-                    };
-                    let req = format!(
-                        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                    )
-                    .into_bytes();
-                    let BufResult(wres, _) = stream.write_all(req).await;
-                    if wres.is_err() || stream.flush().await.is_err() {
-                        let msg = "Failed to send WebSocket handshake".to_string();
+                    let emit_fail = |queue: &CompletionQueue, msg: String| {
                         queue.push_stream_event(CompletionEvent::WsEvent {
                             ws_id,
                             event: WsEvent::Error(msg.clone()),
@@ -1312,87 +1267,166 @@ pub fn spawn_command(
                                 was_clean: false,
                             },
                         });
-                        return;
-                    }
-
-                    let expected_accept = compute_accept_key(&key);
-                    let mut buf = Vec::<u8>::with_capacity(1024);
-                    let mut scratch = vec![0u8; 1024];
-                    let leftover = loop {
-                        scratch.clear();
-                        scratch.resize(1024, 0);
-                        let BufResult(rres, sbuf) = stream.read(scratch).await;
-                        scratch = sbuf;
-                        match rres {
-                            Ok(0) | Err(_) => {
-                                let msg = "WebSocket handshake EOF".to_string();
-                                queue.push_stream_event(CompletionEvent::WsEvent {
-                                    ws_id,
-                                    event: WsEvent::Error(msg.clone()),
-                                });
-                                queue.push(CompletionEvent::WsEvent {
-                                    ws_id,
-                                    event: WsEvent::Close {
-                                        code: 1006,
-                                        reason: msg,
-                                        was_clean: false,
-                                    },
-                                });
-                                return;
-                            }
-                            Ok(n) => {
-                                buf.extend_from_slice(&scratch[..n]);
-                                match parse_upgrade_response(&buf) {
-                                    Ok(Some((accept, consumed))) => {
-                                        if accept != expected_accept {
-                                            let msg = "Invalid Sec-WebSocket-Accept".to_string();
-                                            queue.push_stream_event(CompletionEvent::WsEvent {
-                                                ws_id,
-                                                event: WsEvent::Error(msg.clone()),
-                                            });
-                                            queue.push(CompletionEvent::WsEvent {
-                                                ws_id,
-                                                event: WsEvent::Close {
-                                                    code: 1006,
-                                                    reason: msg,
-                                                    was_clean: false,
-                                                },
-                                            });
-                                            return;
-                                        }
-                                        buf.drain(..consumed);
-                                        break buf;
-                                    }
-                                    Ok(None) => continue,
-                                    Err(msg) => {
-                                        queue.push_stream_event(CompletionEvent::WsEvent {
-                                            ws_id,
-                                            event: WsEvent::Error(msg.clone()),
-                                        });
-                                        queue.push(CompletionEvent::WsEvent {
-                                            ws_id,
-                                            event: WsEvent::Close {
-                                                code: 1006,
-                                                reason: msg,
-                                                was_clean: false,
-                                            },
-                                        });
-                                        return;
-                                    }
-                                }
-                            }
+                    };
+                    let key = match if crate::http::valid_target(&host_header)
+                        && crate::http::valid_target(&path)
+                    {
+                        generate_client_key()
+                    } else {
+                        Err("invalid WebSocket request target".to_string())
+                    } {
+                        Ok(k) => k,
+                        Err(msg) => {
+                            emit_fail(&queue, msg);
+                            return;
                         }
                     };
-
-                    queue.push_stream_event(CompletionEvent::WsEvent {
-                        ws_id,
-                        event: WsEvent::Open,
-                    });
-                    drive_ws_connection(ws_id, stream, leftover, true, sender, queue, true).await;
+                    let stream = match compio::time::timeout(
+                        FETCH_CONNECT_TIMEOUT,
+                        compio::net::TcpStream::connect(addr.as_str()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(err)) => {
+                            emit_fail(&queue, format!("WebSocket connect to {addr} failed: {err}"));
+                            return;
+                        }
+                        Err(_) => {
+                            emit_fail(&queue, format!("WebSocket connect to {addr} timed out"));
+                            return;
+                        }
+                    };
+                    if let Some((connector, domain)) = tls {
+                        let tls_stream = match compio::time::timeout(
+                            TLS_HANDSHAKE_TIMEOUT,
+                            connector.connect(&domain, stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(err)) => {
+                                emit_fail(
+                                    &queue,
+                                    format!("WebSocket TLS handshake failed for {domain}: {err}"),
+                                );
+                                return;
+                            }
+                            Err(_) => {
+                                emit_fail(
+                                    &queue,
+                                    format!("WebSocket TLS handshake timed out for {domain}"),
+                                );
+                                return;
+                            }
+                        };
+                        perform_ws_client_handshake(
+                            ws_id,
+                            tls_stream,
+                            host_header,
+                            path,
+                            key,
+                            sender,
+                            queue,
+                        )
+                        .await;
+                    } else {
+                        perform_ws_client_handshake(
+                            ws_id,
+                            stream,
+                            host_header,
+                            path,
+                            key,
+                            sender,
+                            queue,
+                        )
+                        .await;
+                    }
                 })
                 .detach();
         }
     }
+}
+
+async fn perform_ws_client_handshake<
+    S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsHalves,
+>(
+    ws_id: WsId,
+    mut stream: S,
+    host_header: String,
+    path: String,
+    key: String,
+    sender: Rc<WsSender>,
+    queue: Rc<CompletionQueue>,
+) {
+    let emit_fail = |queue: &CompletionQueue, msg: String| {
+        queue.push_stream_event(CompletionEvent::WsEvent {
+            ws_id,
+            event: WsEvent::Error(msg.clone()),
+        });
+        queue.push(CompletionEvent::WsEvent {
+            ws_id,
+            event: WsEvent::Close {
+                code: 1006,
+                reason: msg,
+                was_clean: false,
+            },
+        });
+    };
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    .into_bytes();
+    let BufResult(wres, _) = stream.write_all(req).await;
+    if wres.is_err() || stream.flush().await.is_err() {
+        emit_fail(&queue, "Failed to send WebSocket handshake".to_string());
+        return;
+    }
+
+    let expected_accept = compute_accept_key(&key);
+    let mut buf = Vec::<u8>::with_capacity(1024);
+    let mut scratch = vec![0u8; 1024];
+    let leftover = loop {
+        scratch.clear();
+        scratch.resize(1024, 0);
+        let Ok(BufResult(rres, sbuf)) =
+            compio::time::timeout(HEADER_READ_TIMEOUT, stream.read(scratch)).await
+        else {
+            emit_fail(&queue, "WebSocket handshake timed out".to_string());
+            return;
+        };
+        scratch = sbuf;
+        match rres {
+            Ok(0) | Err(_) => {
+                emit_fail(&queue, "WebSocket handshake EOF".to_string());
+                return;
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&scratch[..n]);
+                match parse_upgrade_response(&buf) {
+                    Ok(Some((accept, consumed))) => {
+                        if accept != expected_accept {
+                            emit_fail(&queue, "Invalid Sec-WebSocket-Accept".to_string());
+                            return;
+                        }
+                        buf.drain(..consumed);
+                        break buf;
+                    }
+                    Ok(None) => continue,
+                    Err(msg) => {
+                        emit_fail(&queue, msg);
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    queue.push_stream_event(CompletionEvent::WsEvent {
+        ws_id,
+        event: WsEvent::Open,
+    });
+    drive_ws_connection(ws_id, stream, leftover, true, sender, queue, true).await;
 }
 
 async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1911,17 +1945,24 @@ pub fn upgrade_http_to_ws(
     Some(ws_id)
 }
 
-/// Queues an outbound `ws://` client handshake on the thread-local `compio` loop.
+/// Queues an outbound `ws://` or `wss://` client handshake on the thread-local `compio` loop.
 pub fn connect_ws_client(
     ctx: &mut Ctx,
     addr: impl ToString,
     host_header: String,
     path: String,
+    tls_domain: Option<String>,
 ) -> WsId {
     let state = ctx
         .op_state()
         .get_mut::<EventLoopState>()
         .expect("EventLoopState must be installed in Runtime");
+    let tls = tls_domain.map(|domain| {
+        (
+            tls::connector_from_config(state.tls_client_config()),
+            domain,
+        )
+    });
     state.next_ws_id += 1;
     let ws_id = state.next_ws_id;
     let sender = Rc::new(WsSender::default());
@@ -1931,6 +1972,7 @@ pub fn connect_ws_client(
         addr: addr.to_string(),
         host_header,
         path,
+        tls,
         sender,
     });
     ws_id

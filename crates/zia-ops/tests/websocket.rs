@@ -350,3 +350,129 @@ fn websocket_server_sends_1001_on_graceful_shutdown() {
     server_thread.join().expect("server thread");
     assert_eq!(out.stdout(), vec!["open", "close:1001:true"]);
 }
+
+#[test]
+fn wss_client_and_server_tls_upgrade_echo_text_binary_and_close() {
+    let dir = std::env::temp_dir().join(format!("zia-wss-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp cert dir");
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("generate self-signed cert");
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.signing_key.serialize_pem();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, &cert_pem).expect("write cert");
+    std::fs::write(&key_path, &key_pem).expect("write key");
+
+    let cert_js = cert_path.to_string_lossy().replace('\\', "\\\\");
+    let key_js = key_path.to_string_lossy().replace('\\', "\\\\");
+
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.set_tls_ca_pem(cert_pem.as_bytes())
+        .expect("custom CA PEM should load");
+
+    rt.eval_script(&format!(
+        r#"
+        const srv = Zia.serve({{
+            hostname: "127.0.0.1",
+            port: 0,
+            cert: "{cert_js}",
+            key: "{key_js}",
+        }}, (req) => {{
+            if (req.headers.get("upgrade") === "websocket") {{
+                const {{ socket, response }} = Zia.upgradeWebSocket(req);
+                socket.onmessage = (ev) => {{
+                    if (typeof ev.data === "string") {{
+                        socket.send("echo:" + ev.data);
+                    }} else {{
+                        socket.send(ev.data);
+                    }}
+                }};
+                socket.onclose = () => srv.close();
+                return response;
+            }}
+            return new Response("not-ws", {{ status: 400 }});
+        }});
+
+        const ws = new WebSocket(`wss://127.0.0.1:${{srv.port}}/ws`);
+        ws.onopen = () => {{
+            console.log("open");
+            ws.send("hello tls");
+            ws.send(new Uint8Array([9, 8, 7, 6]));
+        }};
+        ws.onmessage = (ev) => {{
+            if (typeof ev.data === "string") {{
+                console.log("text:" + ev.data);
+            }} else {{
+                console.log("bin:" + Array.from(new Uint8Array(ev.data)).join(","));
+                ws.close(1000, "done");
+            }}
+        }};
+        ws.onclose = (ev) => {{
+            console.log("close:" + ev.code + ":" + ev.wasClean);
+        }};
+        "#
+    ))
+    .expect("wss echo script should succeed");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        out.stdout(),
+        vec![
+            "open",
+            "text:echo:hello tls",
+            "bin:9,8,7,6",
+            "close:1000:true"
+        ]
+    );
+}
+
+#[test]
+fn wss_client_rejects_untrusted_cert_and_enforces_sandbox() {
+    // 1. Sandbox blocks wss:// before DNS or TLS.
+    let (mut sandbox_rt, _) = new_runtime(Permissions::sandboxed());
+    let err = sandbox_rt
+        .eval_script(r#"new WebSocket("wss://blocked.invalid/ws");"#)
+        .expect_err("sandbox must reject wss://");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("PermissionDenied") || msg.contains("net"),
+        "unexpected error: {msg}"
+    );
+
+    // 2. Default roots reject self-signed cert.
+    let dir = std::env::temp_dir().join(format!("zia-wss-untrusted-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp cert dir");
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+        .expect("generate self-signed cert");
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).expect("write cert");
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).expect("write key");
+    let cert_js = cert_path.to_string_lossy().replace('\\', "\\\\");
+    let key_js = key_path.to_string_lossy().replace('\\', "\\\\");
+
+    let (mut rt, out) = new_runtime(Permissions::unrestricted());
+    rt.eval_script(&format!(
+        r#"
+        const srv = Zia.serve({{
+            hostname: "127.0.0.1",
+            port: 0,
+            cert: "{cert_js}",
+            key: "{key_js}",
+        }}, () => new Response("nope", {{ status: 400 }}));
+        const ws = new WebSocket(`wss://127.0.0.1:${{srv.port}}/ws`);
+        ws.onopen = () => console.log("unexpected-open");
+        ws.onerror = () => console.log("error");
+        ws.onclose = (ev) => {{
+            console.log("close:" + ev.code + ":" + ev.wasClean);
+            srv.close();
+        }};
+        "#
+    ))
+    .expect("untrusted wss script should complete");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.stdout(), vec!["error", "close:1006:false"]);
+}

@@ -1209,17 +1209,22 @@ fn zia_ws_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     let raw_url = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
     let parsed = url::Url::parse(&raw_url)
         .map_err(|_| ctx.make_error("SyntaxError", format!("Invalid WebSocket URL: {raw_url}")))?;
-    if parsed.scheme() != "ws" {
-        return Err(ctx.make_error(
-            "SyntaxError",
-            format!("Unsupported WebSocket URL scheme: {}:", parsed.scheme()),
-        ));
-    }
+    let is_tls = match parsed.scheme() {
+        "ws" => false,
+        "wss" => true,
+        other => {
+            return Err(ctx.make_error(
+                "SyntaxError",
+                format!("Unsupported WebSocket URL scheme: {other}:"),
+            ));
+        }
+    };
     let host = parsed
         .host_str()
         .ok_or_else(|| ctx.make_error("SyntaxError", "WebSocket URL missing host"))?
         .to_string();
-    let port = parsed.port_or_known_default().unwrap_or(80);
+    let default_port = if is_tls { 443 } else { 80 };
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
     let host_header = match parsed.port() {
         Some(p) => format!("{host}:{p}"),
         None => host.clone(),
@@ -1228,11 +1233,16 @@ fn zia_ws_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
         Some(q) => format!("{}?{q}", parsed.path()),
         None => parsed.path().to_string(),
     };
-    // Enforce --allow-net BEFORE DNS resolution so denied hosts leak zero queries.
+    // Enforce --allow-net BEFORE DNS resolution or TLS handshake so denied hosts leak zero queries.
     check_net_perm(ctx, &host, port)?;
-    // DNS and connection happen on the Compio task, after the permission check.
+    let tls_domain = if is_tls {
+        Some(normalize_tls_domain(&host).map_err(|msg| ctx.make_error("SyntaxError", msg))?)
+    } else {
+        None
+    };
+    // DNS, TLS, and connection happen on the Compio task, after the permission check.
     let addr = format!("{host}:{port}");
-    let ws_id = connect_ws_client(ctx, addr, host_header, path);
+    let ws_id = connect_ws_client(ctx, addr, host_header, path, tls_domain);
     Ok(Value::Num(ws_id as f64))
 }
 
