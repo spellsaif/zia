@@ -36,22 +36,13 @@
   }
 
   // This runtime has no DOM tree: dispatch is at the target only.
-  const events = new WeakMap();
-  const targets = new WeakMap();
-  // A signal with no internal subscriptions needs no Set allocation.
-  const abortAlgorithms = new WeakMap();
-
-  function eventState(event) {
-    const state = events.get(event);
-    if (!state) throw new TypeError("Expected Event");
-    return state;
-  }
-
-  function listeners(target) {
-    const list = targets.get(target);
-    if (!list) throw new TypeError("Expected EventTarget");
-    return list;
-  }
+  const isList = Array.isArray;
+  const CAPTURE = 1;
+  const ONCE = 2;
+  const PASSIVE = 4;
+  const REMOVED = 8;
+  let eventState, getSlot, setSlot;
+  let getAbortAlgorithms, setAbortAlgorithms, hasAbortSignal;
 
   function eventType(value) {
     if (typeof value === "symbol") throw new TypeError("Invalid event type");
@@ -69,17 +60,19 @@
   }
 
   class Event {
+    #state;
+    static { eventState = event => event.#state; }
     constructor(type, options) {
       if (arguments.length === 0) throw new TypeError("Event requires a type");
       const name = eventType(type);
-      events.set(this, {
+      this.#state = {
         type: name, bubbles: !!(options && options.bubbles),
         cancelable: !!(options && options.cancelable),
         composed: !!(options && options.composed),
         timeStamp: globalThis.performance ? globalThis.performance.now() : 0,
         target: null, currentTarget: null, dispatching: false, trusted: false,
         stopped: false, immediate: false, passive: false, canceled: false,
-      });
+      };
     }
     get type() { return eventState(this).type; }
     get bubbles() { return eventState(this).bubbles; }
@@ -130,46 +123,50 @@
     Object.defineProperty(Event.prototype, name, { value, enumerable: true });
   }
 
-  const details = new WeakMap();
   class CustomEvent extends Event {
+    #detail;
     constructor(type, options = {}) {
       if (arguments.length === 0) throw new TypeError("CustomEvent requires a type");
       super(type, options);
       const detail = options == null ? undefined : options.detail;
-      details.set(this, detail === undefined ? null : detail);
+      this.#detail = detail === undefined ? null : detail;
     }
-    get detail() { return details.get(this); }
+    get detail() { return this.#detail; }
     initCustomEvent(type, bubbles = false, cancelable = false, detail = null) {
       if (eventState(this).dispatching) return;
       this.initEvent(type, bubbles, cancelable);
-      details.set(this, detail);
+      this.#detail = detail;
     }
   }
 
   // Abort algorithms are separate from public listeners: dispatchEvent() and
   // stopImmediatePropagation() must not control native operation cancellation.
   function subscribeAbort(signal, callback) {
-    let algorithms = abortAlgorithms.get(signal);
-    if (algorithms === undefined) throw new TypeError("Expected AbortSignal");
+    let algorithms = getAbortAlgorithms(signal);
     if (signal.aborted) {
       callback();
       return () => {};
     }
     if (algorithms === null) {
       algorithms = new Set();
-      abortAlgorithms.set(signal, algorithms);
+      setAbortAlgorithms(signal, algorithms);
     }
     algorithms.add(callback);
     return () => algorithms.delete(callback);
   }
 
-  function removeEntry(list, entry) {
-    if (entry.removed) return;
-    entry.removed = true;
-    if (list.length === 1 && list[0] === entry) list.length = 0;
-    else {
-      const index = list.indexOf(entry);
-      if (index !== -1) list.splice(index, 1);
+  function removeEntry(target, entry) {
+    if (entry.flags & REMOVED) return;
+    entry.flags |= REMOVED;
+    const slot = getSlot(target);
+    if (slot === entry) setSlot(target, null);
+    else if (slot !== null && isList(slot)) {
+      const index = slot.indexOf(entry);
+      if (index !== -1) {
+        slot.splice(index, 1);
+        if (slot.length === 1) setSlot(target, slot[0]);
+        else if (slot.length === 0) setSlot(target, null);
+      }
     }
     if (entry.unsubscribe) {
       entry.unsubscribe();
@@ -177,50 +174,74 @@
     }
   }
 
+  function matches(entry, type, callback, capture) {
+    return entry.type === type && entry.callback === callback &&
+      (entry.flags & CAPTURE) === capture;
+  }
+
   class EventTarget {
-    constructor() { targets.set(this, []); }
+    // Empty targets need no list. A single listener occupies the slot directly;
+    // promote to an array only when multiple listeners actually exist.
+    #slot = null;
+    static {
+      getSlot = target => target.#slot;
+      setSlot = (target, slot) => { target.#slot = slot; };
+    }
     addEventListener(type, callback, options = false) {
-      const list = listeners(this);
+      // Brand check before coercion; re-read the slot after potentially
+      // reentrant dictionary getters, so their listener changes are visible.
+      let slot = this.#slot;
       if (arguments.length < 2) throw new TypeError("Listener required");
       type = eventType(type);
       if (callback === null || callback === undefined) return;
       if (typeof callback !== "function" && typeof callback !== "object")
         throw new TypeError("Invalid listener");
       const dict = options !== null && typeof options === "object";
-      const capture = dict ? !!options.capture : !!options;
+      const capture = (dict ? !!options.capture : !!options) ? CAPTURE : 0;
       const once = dict && !!options.once;
       const passive = dict && !!options.passive;
       const signal = dict ? options.signal : undefined;
-      if (signal !== undefined && !abortAlgorithms.has(signal))
+      if (signal !== undefined && !hasAbortSignal(signal))
         throw new TypeError("Expected AbortSignal");
       if (signal && signal.aborted) return;
-      for (let i = 0; i < list.length; i++) {
-        const entry = list[i];
-        if (entry.type === type && entry.callback === callback && entry.capture === capture) return;
-      }
-      const entry = { type, callback, capture, once, passive, removed: false, unsubscribe: null };
-      list.push(entry);
-      if (signal) entry.unsubscribe = subscribeAbort(signal, () => removeEntry(list, entry));
+      slot = this.#slot;
+      const multiple = slot !== null && isList(slot);
+      if (multiple) {
+        for (let i = 0; i < slot.length; i++) {
+          if (matches(slot[i], type, callback, capture)) return;
+        }
+      } else if (slot !== null && matches(slot, type, callback, capture)) return;
+      const entry = { type, callback, flags: capture | (once ? ONCE : 0) | (passive ? PASSIVE : 0), unsubscribe: null };
+      if (slot === null) this.#slot = entry;
+      else if (multiple) slot.push(entry);
+      else this.#slot = [slot, entry];
+      if (signal) entry.unsubscribe = subscribeAbort(signal, () => removeEntry(this, entry));
     }
     removeEventListener(type, callback, options = false) {
-      const list = listeners(this);
+      let slot = this.#slot;
       if (arguments.length < 2) throw new TypeError("Listener required");
       type = eventType(type);
-      const capture = captureOption(options);
-      for (let i = 0; i < list.length; i++) {
-        const entry = list[i];
-        if (entry.type === type && entry.callback === callback && entry.capture === capture) {
-          removeEntry(list, entry);
+      const capture = captureOption(options) ? CAPTURE : 0;
+      slot = this.#slot;
+      if (slot === null) return;
+      if (!isList(slot)) {
+        if (matches(slot, type, callback, capture)) removeEntry(this, slot);
+        return;
+      }
+      for (let i = 0; i < slot.length; i++) {
+        const entry = slot[i];
+        if (matches(entry, type, callback, capture)) {
+          removeEntry(this, entry);
           return;
         }
       }
     }
-    dispatchEvent(event) { return dispatch(this, event, false); }
+    dispatchEvent(event) { return dispatch(this, event, false, this.#slot); }
   }
 
-  function invokeListener(target, event, state, list, entry) {
-    if (entry.once) removeEntry(list, entry);
-    state.passive = entry.passive;
+  function invokeListener(target, event, state, entry) {
+    if (entry.flags & ONCE) removeEntry(target, entry);
+    state.passive = !!(entry.flags & PASSIVE);
     try {
       if (typeof entry.callback === "function") entry.callback.call(target, event);
       else entry.callback.handleEvent(event);
@@ -231,7 +252,7 @@
     }
   }
 
-  function dispatch(target, event, trusted, list = listeners(target)) {
+  function dispatch(target, event, trusted, slot) {
     const state = eventState(event);
     if (state.dispatching) throw new DOMException("Event is already dispatching", "InvalidStateError");
     state.dispatching = true;
@@ -239,24 +260,25 @@
     state.target = target;
     state.currentTarget = target;
     try {
-      // The common single non-capture listener has no earlier capture phase
-      // and no remaining listeners to snapshot. Additions during this call
-      // must not be dispatched in the same phase.
-      if (!state.stopped && list.length === 1 && !list[0].capture) {
-        const entry = list[0];
-        if (!entry.removed && entry.type === state.type) {
-          invokeListener(target, event, state, list, entry);
+      // A single non-capture listener needs neither a list nor a snapshot.
+      if (!state.stopped && slot !== null && !isList(slot) && !(slot.flags & CAPTURE)) {
+        if (!(slot.flags & REMOVED) && slot.type === state.type) {
+          invokeListener(target, event, state, slot);
         }
-      } else {
+      } else if (slot !== null) {
         for (let phase = 0; phase < 2; phase++) {
-          if (state.stopped || list.length === 0) break;
-          const capture = phase === 0;
-          const snapshot = list.slice();
+          if (state.stopped) break;
+          // Capture listeners can add or remove non-capture listeners.
+          const current = getSlot(target);
+          if (current === null) break;
+          const capture = phase === 0 ? CAPTURE : 0;
+          const snapshot = isList(current) ? current.slice() : [current];
           for (let i = 0; i < snapshot.length; i++) {
             if (state.immediate) break;
             const entry = snapshot[i];
-            if (entry.removed || entry.type !== state.type || entry.capture !== capture) continue;
-            invokeListener(target, event, state, list, entry);
+            if (entry.flags & REMOVED || entry.type !== state.type ||
+                (entry.flags & CAPTURE) !== capture) continue;
+            invokeListener(target, event, state, entry);
           }
         }
       }
@@ -270,10 +292,17 @@
   }
 
   class AbortSignal extends EventTarget {
+    // Internal operation subscriptions are separate from public event slots.
+    #algorithms = null;
+    static {
+      getAbortAlgorithms = signal => signal.#algorithms;
+      setAbortAlgorithms = (signal, algorithms) => { signal.#algorithms = algorithms; };
+      hasAbortSignal = signal => signal !== null && typeof signal === "object" &&
+        #algorithms in signal;
+    }
     constructor(token) {
       if (token !== INTERNAL_ABORT) throw new TypeError("Illegal constructor");
       super();
-      abortAlgorithms.set(this, null);
       this._aborted = false;
       this._reason = undefined;
       this._onabort = null;
@@ -311,17 +340,17 @@
       this._aborted = true;
       this._reason = reason !== undefined
         ? reason : new DOMException("The operation was aborted.", "AbortError");
-      const algorithms = abortAlgorithms.get(this);
+      const algorithms = this.#algorithms;
       if (algorithms !== null) {
-        abortAlgorithms.set(this, null);
+        this.#algorithms = null;
         const pending = Array.from(algorithms);
         algorithms.clear();
         for (const algorithm of pending) {
           try { algorithm(); } catch (error) { reportListenerError(error); }
         }
       }
-      const list = listeners(this);
-      if (list.length !== 0) dispatch(this, new Event("abort"), true, list);
+      const slot = getSlot(this);
+      if (slot !== null) dispatch(this, new Event("abort"), true, slot);
     }
 
     static abort(reason) {
