@@ -1,13 +1,26 @@
-name: UTF-8 draft evidence
+name: Web API performance evidence
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      baseline_sha:
+        description: Full 40-character baseline commit SHA in this repository
+        required: true
+        type: string
+      mode:
+        description: Web API workload to evaluate
+        required: true
+        type: choice
+        options:
+          - decoder
+          - event
+      diagnostics:
+        description: Include targeted decoder or abort lifecycle diagnostics
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
   evidence:
-    if: github.head_ref == 'fix/text-decoder-conformance'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -15,15 +28,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: isolated-web-api-evidence-v1
-      - name: Build baseline
+      - name: Resolve and validate comparison
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ inputs.baseline_sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Expected a full baseline commit SHA" >&2
+            exit 1
+          fi
+          BASE_SHA="$(printf '%s' "$BASE_SHA" | tr 'A-F' 'a-f')"
+          test "$(git rev-parse --verify "$BASE_SHA^{commit}")" = "$BASE_SHA"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          if [[ "$BASE_SHA" == "$HEAD_SHA" ]]; then
+            echo "Select distinct baseline and candidate commits" >&2
+            exit 1
+          fi
+          printf 'BASE_SHA=%s\n' "$BASE_SHA" >> "$GITHUB_ENV"
+      - name: Build baseline
         run: |
           git worktree add --detach "$RUNNER_TEMP/zia-base" "$BASE_SHA"
           test "$(git -C "$RUNNER_TEMP/zia-base" rev-parse HEAD)" = "$BASE_SHA"
@@ -32,29 +61,38 @@ jobs:
       - name: Build candidate
         id: candidate_build
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           cargo build --release --locked -p zia-cli
-          if cmp -s "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia"; then
-            echo "Baseline and candidate unexpectedly identical" >&2
-            exit 1
-          fi
+          mkdir -p target
           {
-            printf 'baseline commit: %s\n' "$(git -C "$RUNNER_TEMP/zia-base" rev-parse HEAD)"
+            printf 'baseline commit: %s\n' "$BASE_SHA"
             sha256sum "$RUNNER_TEMP/zia-baseline"
             printf 'candidate commit: %s\n' "$HEAD_SHA"
             sha256sum "$CARGO_TARGET_DIR/release/zia"
+            rustc --version
+            cargo --version
+            uname -srm
+            if cmp -s "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia"; then
+              echo "Binaries are byte-identical; timing differences may be noise."
+            fi
           } | tee target/web-api-build-provenance.txt
       - name: Same-runner comparison (raw samples, no automatic performance claim)
-        run: python3 scripts/web_api_compare.py decoder "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia"
+        env:
+          MODE: ${{ inputs.mode }}
+        run: python3 scripts/web_api_compare.py "$MODE" "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia"
       - uses: actions/checkout@v4
         with:
           repository: web-platform-tests/wpt
           ref: c2ded94c20d9e7b6fdba62966c3036960099d871
           path: wpt-checkout
-          sparse-checkout: encoding
+          sparse-checkout: |
+            encoding
+            dom/events
+          persist-credentials: false
       - name: Run pinned encoding subset on baseline (retain failures as evidence)
+        if: inputs.mode == 'decoder'
         run: |
           set +e
           python3 scripts/run_wpt_encoding_subset.py --wpt wpt-checkout --binary "$RUNNER_TEMP/zia-baseline" --output target/wpt-baseline.json
@@ -70,7 +108,8 @@ jobs:
               assert "error" not in entry, entry
               print(path, [case["name"] for case in entry["cases"] if case["status"] != "pass"])
           PY
-      - name: Run pinned encoding subset (one documented unsupported UTF-16 case)
+      - name: Run pinned encoding subset (allow only documented UTF-16 gap)
+        if: inputs.mode == 'decoder'
         run: |
           set +e
           python3 scripts/run_wpt_encoding_subset.py --wpt wpt-checkout --binary "$CARGO_TARGET_DIR/release/zia" --output target/wpt-web-api.json
@@ -90,24 +129,34 @@ jobs:
                   if case["status"] != "pass":
                       failures.append(case["name"])
           assert total == 43, total
-          assert failures == ["Fatal flag: utf-16le - truncated code unit"], failures
-          print("42/43 passed; UTF-16 case explicitly unsupported")
+          assert failures in ([], ["Fatal flag: utf-16le - truncated code unit"]), failures
+          print(f"{total - len(failures)}/{total} passed; only documented UTF-16 gap allowed")
           PY
-      - name: Representative Hono loopback and UTF-8 stream workloads
+      - name: Run pinned standalone EventTarget subset
+        if: inputs.mode == 'event'
+        run: python3 scripts/run_wpt_event_subset.py --wpt wpt-checkout --binary "$CARGO_TARGET_DIR/release/zia" --output target/wpt-web-api.json
+      - name: Representative Hono loopback and selected Web API workload
         if: ${{ !cancelled() && steps.candidate_build.outcome == 'success' }}
-        run: python3 scripts/web_api_application_evidence.py decoder "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia" --output target/web-api-application.json
+        env:
+          MODE: ${{ inputs.mode }}
+        run: python3 scripts/web_api_application_evidence.py "$MODE" "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia" --output target/web-api-application.json
       - name: Compile and run test-only decoder boundary diagnostics
-        if: ${{ !cancelled() && steps.candidate_build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.candidate_build.outcome == 'success' && inputs.mode == 'decoder' && inputs.diagnostics }}
         run: |
           cp crates/zia-ops/src/decoder_boundary_profile.rs "$RUNNER_TEMP/zia-base/crates/zia-ops/src/"
-          printf '\n#[cfg(test)]\nmod decoder_boundary_profile;\n' >> "$RUNNER_TEMP/zia-base/crates/zia-ops/src/lib.rs"
+          if ! grep -qx 'mod decoder_boundary_profile;' "$RUNNER_TEMP/zia-base/crates/zia-ops/src/lib.rs"; then
+            printf '\n#[cfg(test)]\nmod decoder_boundary_profile;\n' >> "$RUNNER_TEMP/zia-base/crates/zia-ops/src/lib.rs"
+          fi
           cargo test --manifest-path "$RUNNER_TEMP/zia-base/Cargo.toml" --target-dir "$RUNNER_TEMP/zia-baseline-target" --release --locked -p zia-ops --lib --no-run --message-format=json > target/decoder-baseline-test-build.jsonl
           cargo test --release --locked -p zia-ops --lib --no-run --message-format=json > target/decoder-candidate-test-build.jsonl
           python3 scripts/profile_decoder_boundary.py --baseline target/decoder-baseline-test-build.jsonl --candidate target/decoder-candidate-test-build.jsonl --output target/decoder-boundary-profile.json
+      - name: Measure abort lifecycle stages (separate processes, raw samples)
+        if: ${{ !cancelled() && steps.candidate_build.outcome == 'success' && inputs.mode == 'event' && inputs.diagnostics }}
+        run: python3 scripts/profile_abort_lifecycle.py "$RUNNER_TEMP/zia-baseline" "$CARGO_TARGET_DIR/release/zia"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-draft-evidence
+          name: web-api-evidence-${{ inputs.mode }}
           path: |
             target/web-api-build-provenance.txt
             target/web-api-comparison.json
@@ -115,3 +164,4 @@ jobs:
             target/wpt-web-api.json
             target/wpt-baseline.json
             target/decoder-boundary-profile.json
+            target/abort-lifecycle-profile.json
