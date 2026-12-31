@@ -7,6 +7,10 @@
   const nativeAsymImportKey = globalThis.__ziaAsymImportKey;
   const nativeAsymSign = globalThis.__ziaAsymSign;
   const nativeAsymVerify = globalThis.__ziaAsymVerify;
+  const nativeAesGcmEncrypt = globalThis.__ziaAesGcmEncrypt;
+  const nativeAesGcmDecrypt = globalThis.__ziaAesGcmDecrypt;
+  const nativeHkdfDeriveBits = globalThis.__ziaHkdfDeriveBits;
+  const nativePbkdf2DeriveBits = globalThis.__ziaPbkdf2DeriveBits;
   delete globalThis.__ziaPerfNow;
   delete globalThis.__ziaSubtleDigest;
   delete globalThis.__ziaHmacSign;
@@ -15,6 +19,10 @@
   delete globalThis.__ziaAsymImportKey;
   delete globalThis.__ziaAsymSign;
   delete globalThis.__ziaAsymVerify;
+  delete globalThis.__ziaAesGcmEncrypt;
+  delete globalThis.__ziaAesGcmDecrypt;
+  delete globalThis.__ziaHkdfDeriveBits;
+  delete globalThis.__ziaPbkdf2DeriveBits;
 
   const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const B64_MAP = new Int16Array(128);
@@ -259,6 +267,26 @@
         };
       }
 
+      if (name === "AES-GCM") {
+        const len = Number(algorithm.length);
+        if (len === 192) {
+          throw makeDomError("NotSupportedError", "AES-192-GCM is not supported");
+        }
+        if (len !== 128 && len !== 256) {
+          throw makeDomError("OperationError", `Invalid AES-GCM key length: ${algorithm.length}`);
+        }
+        const raw = new Uint8Array(len / 8);
+        globalThis.crypto.getRandomValues(raw);
+        return new CryptoKey(
+          INTERNAL_KEY,
+          "secret",
+          extractable,
+          { name: "AES-GCM", length: len },
+          usages,
+          { raw }
+        );
+      }
+
       throw makeDomError("NotSupportedError", `Unsupported generateKey algorithm: ${name}`);
     },
 
@@ -350,6 +378,22 @@
           return jwk;
         }
         throw makeDomError("NotSupportedError", `Unsupported Ed25519 export format: ${format}`);
+      }
+
+      if (name === "AES-GCM") {
+        if (format === "raw") {
+          return new Uint8Array(data.raw).buffer;
+        }
+        if (format === "jwk") {
+          return {
+            kty: "oct",
+            k: bytesToB64Url(data.raw),
+            alg: key.algorithm.length === 128 ? "A128GCM" : "A256GCM",
+            ext: key.extractable,
+            key_ops: key.usages.slice(),
+          };
+        }
+        throw makeDomError("NotSupportedError", `Unsupported AES-GCM export format: ${format}`);
       }
 
       throw makeDomError("NotSupportedError", `Unsupported exportKey algorithm: ${name}`);
@@ -460,6 +504,51 @@
         throw makeDomError("NotSupportedError", `Unsupported Ed25519 key format: ${format}`);
       }
 
+      if (name === "AES-GCM") {
+        let raw;
+        if (format === "raw") {
+          raw = new Uint8Array(toBytes(keyData));
+        } else if (format === "jwk") {
+          if (!keyData || keyData.kty !== "oct" || typeof keyData.k !== "string") {
+            throw makeDomError("DataError", "Invalid AES-GCM JWK");
+          }
+          raw = b64UrlToBytes(keyData.k);
+          if (keyData.alg !== undefined) {
+            const expectedAlg = raw.byteLength === 16 ? "A128GCM" : raw.byteLength === 32 ? "A256GCM" : "";
+            if (!expectedAlg || keyData.alg !== expectedAlg) {
+              throw makeDomError("DataError", `AES-GCM JWK alg '${keyData.alg}' does not match key length`);
+            }
+          }
+        } else {
+          throw makeDomError("NotSupportedError", `Unsupported AES-GCM key format: ${format}`);
+        }
+        if (raw.byteLength === 24) {
+          throw makeDomError("NotSupportedError", "AES-192-GCM is not supported");
+        }
+        if (raw.byteLength !== 16 && raw.byteLength !== 32) {
+          throw makeDomError("DataError", `Invalid AES-GCM key length: ${raw.byteLength} bytes`);
+        }
+        return new CryptoKey(
+          INTERNAL_KEY,
+          "secret",
+          extractable,
+          { name: "AES-GCM", length: raw.byteLength * 8 },
+          usages,
+          { raw }
+        );
+      }
+
+      if (name === "HKDF" || name === "PBKDF2") {
+        if (format !== "raw") {
+          throw makeDomError("NotSupportedError", `Unsupported ${name} key format: ${format}`);
+        }
+        if (extractable) {
+          throw makeDomError("SyntaxError", `${name} keys cannot be extractable`);
+        }
+        const raw = new Uint8Array(toBytes(keyData));
+        return new CryptoKey(INTERNAL_KEY, "secret", false, { name }, usages, { raw });
+      }
+
       throw makeDomError("NotSupportedError", `Unsupported key algorithm: ${name}`);
     },
 
@@ -539,7 +628,132 @@
       }
       throw makeDomError("NotSupportedError", `Unsupported verify algorithm: ${name}`);
     },
+
+    async encrypt(algorithm, key, data) {
+      const name = algoName(algorithm);
+      if (!(key instanceof CryptoKey) || !key[KEY_DATA]) {
+        throw new TypeError("encrypt requires a valid CryptoKey");
+      }
+      if (!key.usages.includes("encrypt")) {
+        throw makeDomError("InvalidAccessError", "Key does not support 'encrypt' usage");
+      }
+      if (name !== "AES-GCM" || algoName(key.algorithm) !== "AES-GCM") {
+        throw makeDomError("NotSupportedError", `Unsupported encrypt algorithm: ${name}`);
+      }
+      const tagLen = algorithm.tagLength === undefined ? 128 : Number(algorithm.tagLength);
+      if (tagLen !== 128) {
+        throw makeDomError("NotSupportedError", `Unsupported AES-GCM tagLength: ${tagLen}`);
+      }
+      const iv = toBytes(algorithm.iv);
+      const aad = algorithm.additionalData !== undefined ? toBytes(algorithm.additionalData) : EMPTY_BYTES;
+      const plaintext = toBytes(data);
+      try {
+        const out = nativeAesGcmEncrypt(key[KEY_DATA].raw, iv, aad, plaintext);
+        return out.buffer;
+      } catch (err) {
+        throw makeDomError("OperationError", err && err.message ? err.message : String(err));
+      }
+    },
+
+    async decrypt(algorithm, key, data) {
+      const name = algoName(algorithm);
+      if (!(key instanceof CryptoKey) || !key[KEY_DATA]) {
+        throw new TypeError("decrypt requires a valid CryptoKey");
+      }
+      if (!key.usages.includes("decrypt")) {
+        throw makeDomError("InvalidAccessError", "Key does not support 'decrypt' usage");
+      }
+      if (name !== "AES-GCM" || algoName(key.algorithm) !== "AES-GCM") {
+        throw makeDomError("NotSupportedError", `Unsupported decrypt algorithm: ${name}`);
+      }
+      const tagLen = algorithm.tagLength === undefined ? 128 : Number(algorithm.tagLength);
+      if (tagLen !== 128) {
+        throw makeDomError("NotSupportedError", `Unsupported AES-GCM tagLength: ${tagLen}`);
+      }
+      const iv = toBytes(algorithm.iv);
+      const aad = algorithm.additionalData !== undefined ? toBytes(algorithm.additionalData) : EMPTY_BYTES;
+      const ciphertext = toBytes(data);
+      try {
+        const out = nativeAesGcmDecrypt(key[KEY_DATA].raw, iv, aad, ciphertext);
+        return out.buffer;
+      } catch (err) {
+        throw makeDomError("OperationError", err && err.message ? err.message : String(err));
+      }
+    },
+
+    async deriveBits(algorithm, baseKey, length) {
+      if (!(baseKey instanceof CryptoKey) || !baseKey[KEY_DATA]) {
+        throw new TypeError("deriveBits requires a valid CryptoKey");
+      }
+      if (!baseKey.usages.includes("deriveBits")) {
+        throw makeDomError("InvalidAccessError", "Key does not support 'deriveBits' usage");
+      }
+      return deriveBitsRaw(algorithm, baseKey, length);
+    },
+
+    async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+      if (!(baseKey instanceof CryptoKey) || !baseKey[KEY_DATA]) {
+        throw new TypeError("deriveKey requires a valid CryptoKey");
+      }
+      if (!baseKey.usages.includes("deriveKey")) {
+        throw makeDomError("InvalidAccessError", "Key does not support 'deriveKey' usage");
+      }
+      const targetName = algoName(derivedKeyType);
+      let bitLen;
+      if (targetName === "AES-GCM") {
+        bitLen = Number(derivedKeyType.length);
+        if (bitLen === 192) {
+          throw makeDomError("NotSupportedError", "AES-192-GCM is not supported");
+        }
+        if (bitLen !== 128 && bitLen !== 256) {
+          throw makeDomError("OperationError", `Invalid AES-GCM key length: ${derivedKeyType.length}`);
+        }
+      } else if (targetName === "HMAC") {
+        const h = algoName(derivedKeyType.hash);
+        if (h !== "SHA-256" && h !== "SHA-384" && h !== "SHA-512") {
+          throw makeDomError("NotSupportedError", `Unsupported HMAC hash: ${h}`);
+        }
+        bitLen = derivedKeyType.length !== undefined ? Number(derivedKeyType.length) : hmacHashDefaultBytes(h) * 8;
+      } else {
+        throw makeDomError("NotSupportedError", `Unsupported derived key algorithm: ${targetName}`);
+      }
+      const bits = deriveBitsRaw(algorithm, baseKey, bitLen);
+      return subtle.importKey("raw", bits, derivedKeyType, extractable, keyUsages);
+    },
   };
+
+  function deriveBitsRaw(algorithm, baseKey, length) {
+    const name = algoName(algorithm);
+    if (typeof length !== "number" || !Number.isInteger(length) || length < 0 || length % 8 !== 0) {
+      throw makeDomError("OperationError", `Invalid deriveBits length: ${length}`);
+    }
+    const byteLen = length / 8;
+    const hash = algoName(algorithm.hash);
+    if (hash !== "SHA-256" && hash !== "SHA-384" && hash !== "SHA-512") {
+      throw makeDomError("NotSupportedError", `Unsupported ${name} hash: ${hash}`);
+    }
+    const salt = algorithm.salt !== undefined ? toBytes(algorithm.salt) : EMPTY_BYTES;
+    if (name === "HKDF" && algoName(baseKey.algorithm) === "HKDF") {
+      const info = algorithm.info !== undefined ? toBytes(algorithm.info) : EMPTY_BYTES;
+      try {
+        return nativeHkdfDeriveBits(hash, baseKey[KEY_DATA].raw, salt, info, byteLen).buffer;
+      } catch (err) {
+        throw makeDomError("OperationError", err && err.message ? err.message : String(err));
+      }
+    }
+    if (name === "PBKDF2" && algoName(baseKey.algorithm) === "PBKDF2") {
+      const iterations = Number(algorithm.iterations);
+      if (!Number.isInteger(iterations) || iterations < 1) {
+        throw makeDomError("OperationError", `Invalid PBKDF2 iterations: ${algorithm.iterations}`);
+      }
+      try {
+        return nativePbkdf2DeriveBits(hash, baseKey[KEY_DATA].raw, salt, iterations, byteLen).buffer;
+      } catch (err) {
+        throw makeDomError("OperationError", err && err.message ? err.message : String(err));
+      }
+    }
+    throw makeDomError("NotSupportedError", `Unsupported deriveBits algorithm: ${name}`);
+  }
 
   function cloneValue(value, seen) {
     if (value === null || typeof value !== "object") {

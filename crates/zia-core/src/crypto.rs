@@ -306,3 +306,152 @@ pub fn asym_verify(
         other => Err(format!("Unsupported verification algorithm: {other}")),
     }
 }
+
+fn aes_gcm_alg(key: &[u8]) -> Result<&'static ring::aead::Algorithm, String> {
+    match key.len() {
+        16 => Ok(&ring::aead::AES_128_GCM),
+        32 => Ok(&ring::aead::AES_256_GCM),
+        24 => Err("AES-192-GCM is not supported by ring".to_string()),
+        other => Err(format!("Invalid AES-GCM key length: {other} bytes")),
+    }
+}
+
+fn parse_aes_gcm_nonce(iv: &[u8]) -> Result<ring::aead::Nonce, String> {
+    if iv.len() != ring::aead::NONCE_LEN {
+        return Err(format!(
+            "AES-GCM IV must be {} bytes (got {})",
+            ring::aead::NONCE_LEN,
+            iv.len()
+        ));
+    }
+    ring::aead::Nonce::try_assume_unique_for_key(iv)
+        .map_err(|_| "Invalid AES-GCM nonce".to_string())
+}
+
+/// Encrypts `plaintext` with `AES-128-GCM` or `AES-256-GCM`, returning `ciphertext || 16-byte tag`.
+pub fn aes_gcm_encrypt(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    let alg = aes_gcm_alg(key)?;
+    let unbound =
+        ring::aead::UnboundKey::new(alg, key).map_err(|_| "Invalid AES-GCM key".to_string())?;
+    let less_safe = ring::aead::LessSafeKey::new(unbound);
+    let nonce = parse_aes_gcm_nonce(iv)?;
+    let mut in_out = Vec::with_capacity(plaintext.len() + alg.tag_len());
+    in_out.extend_from_slice(plaintext);
+    less_safe
+        .seal_in_place_append_tag(nonce, ring::aead::Aad::from(aad), &mut in_out)
+        .map_err(|_| "AES-GCM encryption failed".to_string())?;
+    Ok(in_out)
+}
+
+/// Decrypts `ciphertext_and_tag` with `AES-128-GCM` or `AES-256-GCM`, returning the plaintext.
+pub fn aes_gcm_decrypt(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ciphertext_and_tag: &[u8],
+) -> Result<Vec<u8>, String> {
+    let alg = aes_gcm_alg(key)?;
+    if ciphertext_and_tag.len() < alg.tag_len() {
+        return Err("AES-GCM ciphertext is shorter than authentication tag".to_string());
+    }
+    let unbound =
+        ring::aead::UnboundKey::new(alg, key).map_err(|_| "Invalid AES-GCM key".to_string())?;
+    let less_safe = ring::aead::LessSafeKey::new(unbound);
+    let nonce = parse_aes_gcm_nonce(iv)?;
+    let mut in_out = ciphertext_and_tag.to_vec();
+    let plain = less_safe
+        .open_in_place(nonce, ring::aead::Aad::from(aad), &mut in_out)
+        .map_err(|_| "AES-GCM decryption failed".to_string())?;
+    let plain_len = plain.len();
+    in_out.truncate(plain_len);
+    Ok(in_out)
+}
+
+struct HkdfOutputLen(usize);
+
+impl ring::hkdf::KeyType for HkdfOutputLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+/// Derives `out_len` bytes using `HKDF` (`SHA-256`, `SHA-384`, or `SHA-512`).
+pub fn hkdf_derive_bits(
+    hash: &str,
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    out_len: usize,
+) -> Result<Vec<u8>, String> {
+    let alg = match hash {
+        "SHA-256" => ring::hkdf::HKDF_SHA256,
+        "SHA-384" => ring::hkdf::HKDF_SHA384,
+        "SHA-512" => ring::hkdf::HKDF_SHA512,
+        other => return Err(format!("Unsupported HKDF hash: {other}")),
+    };
+    if out_len == 0 {
+        return Ok(Vec::new());
+    }
+    let max_len = alg.hmac_algorithm().digest_algorithm().output_len() * 255;
+    if out_len > max_len {
+        return Err(format!(
+            "HKDF derived length {out_len} exceeds maximum {max_len} bytes for {hash}"
+        ));
+    }
+    let prk = ring::hkdf::Salt::new(alg, salt).extract(ikm);
+    let info_slices = [info];
+    let okm = prk
+        .expand(&info_slices, HkdfOutputLen(out_len))
+        .map_err(|_| "HKDF expand failed".to_string())?;
+    let mut out = vec![0u8; out_len];
+    okm.fill(&mut out)
+        .map_err(|_| "HKDF output generation failed".to_string())?;
+    Ok(out)
+}
+
+/// Maximum PBKDF2 output bytes accepted per call (1 MiB).
+const MAX_PBKDF2_BYTES: usize = 1024 * 1024;
+/// Maximum PBKDF2 iterations accepted per call to prevent accidental DoS loops.
+const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+
+/// Derives `out_len` bytes using `PBKDF2` (`SHA-256`, `SHA-384`, or `SHA-512`).
+pub fn pbkdf2_derive_bits(
+    hash: &str,
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    out_len: usize,
+) -> Result<Vec<u8>, String> {
+    let alg = match hash {
+        "SHA-256" => ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        "SHA-384" => ring::pbkdf2::PBKDF2_HMAC_SHA384,
+        "SHA-512" => ring::pbkdf2::PBKDF2_HMAC_SHA512,
+        other => return Err(format!("Unsupported PBKDF2 hash: {other}")),
+    };
+    if iterations == 0 {
+        return Err("PBKDF2 iterations must be at least 1".to_string());
+    }
+    if iterations > MAX_PBKDF2_ITERATIONS {
+        return Err(format!(
+            "PBKDF2 iterations {iterations} exceeds maximum {MAX_PBKDF2_ITERATIONS}"
+        ));
+    }
+    if out_len == 0 {
+        return Ok(Vec::new());
+    }
+    if out_len > MAX_PBKDF2_BYTES {
+        return Err(format!(
+            "PBKDF2 derived length {out_len} exceeds maximum {MAX_PBKDF2_BYTES} bytes"
+        ));
+    }
+    let iters = std::num::NonZeroU32::new(iterations)
+        .ok_or_else(|| "PBKDF2 iterations must be at least 1".to_string())?;
+    let mut out = vec![0u8; out_len];
+    ring::pbkdf2::derive(alg, iters, salt, password, &mut out);
+    Ok(out)
+}
