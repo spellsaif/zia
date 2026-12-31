@@ -639,7 +639,7 @@ fn zia_http_stream_chunk(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<
             }
         }
     };
-    Ok(Value::Bool(reply_http_stream_chunk(ctx, request_id, chunk)))
+    reply_http_stream_chunk(ctx, request_id, chunk)
 }
 
 fn zia_http_stream_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
