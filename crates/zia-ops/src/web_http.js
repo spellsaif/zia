@@ -41,31 +41,122 @@
     return count;
   }
 
+  function normalizeEncodingLabel(label) {
+    const raw = label === "utf-8" ? label :
+      String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase();
+    if (raw === "utf-8" || raw === "utf8" ||
+        raw === "unicode-1-1-utf-8" || raw === "unicode11utf8" ||
+        raw === "unicode20utf8" || raw === "x-unicode20utf8") {
+      return "utf-8";
+    }
+    if (raw === "utf-16le" || raw === "utf-16" || raw === "ucs-2" ||
+        raw === "unicode" || raw === "csunicode" ||
+        raw === "iso-10646-ucs-2" || raw === "unicodefeff") {
+      return "utf-16le";
+    }
+    if (raw === "utf-16be" || raw === "unicodefffe") {
+      return "utf-16be";
+    }
+    throw new RangeError("Unsupported encoding: " + raw);
+  }
+
+  function decodeUtf16(bytes, littleEndian, state, streaming) {
+    if (!state.streaming) {
+      state.pending = null;
+      state.bomSeen = false;
+    }
+    state.streaming = streaming;
+    if (state.pending !== null) {
+      const merged = new Uint8Array(state.pending.length + bytes.length);
+      merged.set(state.pending);
+      merged.set(bytes, state.pending.length);
+      bytes = merged;
+      state.pending = null;
+    }
+    let end = bytes.length;
+    let hasTrailingByte = false;
+    let trailingByte = -1;
+    if (end & 1) {
+      if (streaming) {
+        end -= 1;
+        trailingByte = bytes[end];
+        state.pending = new Uint8Array([trailingByte]);
+        bytes = bytes.subarray(0, end);
+      } else {
+        end -= 1;
+        hasTrailingByte = true;
+      }
+    }
+    let out = "";
+    let i = 0;
+    while (i < end) {
+      const unit = littleEndian
+        ? bytes[i] | (bytes[i + 1] << 8)
+        : (bytes[i] << 8) | bytes[i + 1];
+      i += 2;
+      if (unit >= 0xd800 && unit <= 0xdbff) {
+        if (i + 1 < end) {
+          const next = littleEndian
+            ? bytes[i] | (bytes[i + 1] << 8)
+            : (bytes[i] << 8) | bytes[i + 1];
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            i += 2;
+            out += String.fromCodePoint(0x10000 + ((unit - 0xd800) << 10) + (next - 0xdc00));
+            continue;
+          }
+          if (state.fatal) throw new TypeError("Invalid UTF-16 sequence");
+          out += "\uFFFD";
+        } else if (streaming) {
+          state.pending = trailingByte >= 0
+            ? new Uint8Array([bytes[i - 2], bytes[i - 1], trailingByte])
+            : new Uint8Array([bytes[i - 2], bytes[i - 1]]);
+          break;
+        } else {
+          if (state.fatal) throw new TypeError("Invalid UTF-16 sequence");
+          out += "\uFFFD";
+        }
+      } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+        if (state.fatal) throw new TypeError("Invalid UTF-16 sequence");
+        out += "\uFFFD";
+      } else {
+        out += String.fromCharCode(unit);
+      }
+    }
+    if (hasTrailingByte) {
+      if (state.fatal) throw new TypeError("Truncated UTF-16 byte sequence");
+      out += "\uFFFD";
+    }
+    if (!state.bomSeen && out.length > 0) {
+      state.bomSeen = true;
+      if (!state.ignoreBOM && out.charCodeAt(0) === 0xfeff) out = out.slice(1);
+    }
+    if (!streaming) {
+      state.pending = null;
+      state.bomSeen = false;
+    }
+    return out;
+  }
+
   const decoderStates = new WeakMap();
   class TextDecoder {
     constructor(label = "utf-8", options = {}) {
-      const encoding = label === "utf-8" ? label :
-        String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase();
-      if (encoding !== "utf-8" && encoding !== "utf8" &&
-          encoding !== "unicode-1-1-utf-8" && encoding !== "unicode11utf8" &&
-          encoding !== "unicode20utf8" && encoding !== "x-unicode20utf8") {
-        throw new RangeError("Unsupported encoding: " + encoding);
-      }
+      const encoding = normalizeEncodingLabel(label);
       decoderStates.set(this, {
+        encoding,
         fatal: Boolean(options && options.fatal),
         ignoreBOM: Boolean(options && options.ignoreBOM),
         pending: null, bomSeen: false, streaming: false,
       });
     }
-    get encoding() { return "utf-8"; }
+    get encoding() { return decoderStates.get(this).encoding; }
     get fatal() { return decoderStates.get(this).fatal; }
     get ignoreBOM() { return decoderStates.get(this).ignoreBOM; }
     decode(input, options) {
       const state = decoderStates.get(this);
       if (!state) throw new TypeError("Expected TextDecoder");
-      // Ordinary decode calls never need stream state or JS-side BOM handling.
+      // Ordinary UTF-8 decode calls never need stream state or JS-side BOM handling.
       // The native op validates bytes, strips a leading BOM and decodes in one pass.
-      if (options === undefined && !state.streaming && input instanceof Uint8Array) {
+      if (state.encoding === "utf-8" && options === undefined && !state.streaming && input instanceof Uint8Array) {
         return utf8Decode(input, state.fatal, !state.ignoreBOM);
       }
       let bytes;
@@ -76,6 +167,9 @@
         bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
       } else throw new TypeError("Expected BufferSource");
       const streaming = Boolean(options && options.stream);
+      if (state.encoding !== "utf-8") {
+        return decodeUtf16(bytes, state.encoding === "utf-16le", state, streaming);
+      }
       if (!streaming && !state.streaming) {
         return utf8Decode(bytes, state.fatal, !state.ignoreBOM);
       }

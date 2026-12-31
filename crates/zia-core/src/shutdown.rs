@@ -1,10 +1,13 @@
 //! Cross-platform event-driven graceful shutdown signal coordination for `zia serve`.
 
+use std::collections::HashMap;
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
+#[cfg(windows)]
+use std::sync::atomic::AtomicUsize;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, AtomicUsize};
 #[cfg(unix)]
@@ -13,7 +16,8 @@ use std::sync::Once;
 #[derive(Default)]
 struct ShutdownInner {
     requested: AtomicBool,
-    wakers: Mutex<Vec<Waker>>,
+    next_waiter_id: AtomicU64,
+    wakers: Mutex<HashMap<u64, Waker>>,
 }
 
 impl ShutdownInner {
@@ -23,13 +27,30 @@ impl ShutdownInner {
             let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        for waker in wakers {
+        for (_, waker) in wakers {
             waker.wake();
         }
     }
 
     fn is_requested(&self) -> bool {
         self.requested.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.wakers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+struct ShutdownWaiterGuard<'a> {
+    inner: &'a ShutdownInner,
+    id: u64,
+}
+
+impl Drop for ShutdownWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.inner.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.id);
     }
 }
 
@@ -64,7 +85,15 @@ impl ShutdownSignal {
     }
 
     /// Asynchronously waits until shutdown is requested with zero timer polling.
+    ///
+    /// Uses a unique waiter slot removed on drop so repeated polling inside `select!`
+    /// neither duplicates nor leaks wakers.
     pub async fn wait(&self) {
+        let id = self.inner.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+        let _guard = ShutdownWaiterGuard {
+            inner: &self.inner,
+            id,
+        };
         poll_fn(|cx| {
             if self.is_requested() {
                 return Poll::Ready(());
@@ -72,7 +101,7 @@ impl ShutdownSignal {
             {
                 let mut guard = self.inner.wakers.lock().unwrap_or_else(|e| e.into_inner());
                 if !self.is_requested() {
-                    guard.push(cx.waker().clone());
+                    guard.insert(id, cx.waker().clone());
                     return Poll::Pending;
                 }
             }
@@ -152,11 +181,50 @@ fn ensure_signal_relay() {
     });
 }
 
-/// Installs `SIGINT` and `SIGTERM` handlers (Unix) and returns a shared [`ShutdownSignal`].
+#[cfg(windows)]
+static WIN_SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static WIN_SIGNAL_TARGET: Mutex<Option<Arc<ShutdownInner>>> = Mutex::new(None);
+#[cfg(windows)]
+static WIN_HANDLER_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+type WinCtrlHandler = extern "system" fn(u32) -> i32;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetConsoleCtrlHandler(handler: Option<WinCtrlHandler>, add: i32) -> i32;
+}
+
+#[cfg(windows)]
+extern "system" fn handle_windows_ctrl(ctrl_type: u32) -> i32 {
+    // CTRL_C_EVENT = 0, CTRL_BREAK_EVENT = 1, CTRL_CLOSE_EVENT = 2
+    if !matches!(ctrl_type, 0 | 1 | 2) {
+        return 0;
+    }
+    let prev = WIN_SIGNAL_COUNT.fetch_add(1, Ordering::AcqRel);
+    if prev >= 1 {
+        // Second Ctrl+C/Break lets Windows perform default immediate termination.
+        return 0;
+    }
+    let target = WIN_SIGNAL_TARGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(inner) = target {
+        inner.trigger();
+        1
+    } else {
+        0
+    }
+}
+
+/// Installs OS shutdown handlers (`SIGINT`/`SIGTERM` on Unix, console control handler on Windows)
+/// and returns a shared [`ShutdownSignal`].
 ///
-/// The first signal wakes all workers via a self-pipe relay thread for graceful draining
-/// with zero idle timer polling; a second signal restores the default disposition and
-/// terminates immediately.
+/// The first signal wakes all workers for graceful draining with zero idle timer polling;
+/// a second signal restores default termination.
 pub fn install_signal_handlers() -> ShutdownSignal {
     #[cfg(unix)]
     {
@@ -179,8 +247,65 @@ pub fn install_signal_handlers() -> ShutdownSignal {
         }
         signal
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let signal = ShutdownSignal::new();
+        {
+            let mut target = WIN_SIGNAL_TARGET.lock().unwrap_or_else(|e| e.into_inner());
+            *target = Some(Arc::clone(&signal.inner));
+        }
+        WIN_SIGNAL_COUNT.store(0, Ordering::Release);
+        if !WIN_HANDLER_REGISTERED.swap(true, Ordering::AcqRel) {
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(handle_windows_ctrl), 1);
+            }
+        }
+        signal
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         ShutdownSignal::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, RawWaker, RawWakerVTable};
+
+    fn noop_waker() -> Waker {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        fn noop(_: *const ()) {}
+        const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    #[test]
+    fn shutdown_wait_deduplicates_and_cleans_up_on_drop() {
+        let signal = ShutdownSignal::new();
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        {
+            let mut fut = Box::pin(signal.wait());
+            assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+            assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+            assert_eq!(signal.inner.waiter_count(), 1);
+        }
+        assert_eq!(signal.inner.waiter_count(), 0);
+
+        let mut fut = Box::pin(signal.wait());
+        assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+        assert_eq!(signal.inner.waiter_count(), 1);
+        signal.request();
+        assert_eq!(signal.inner.waiter_count(), 0);
+        assert!(matches!(
+            Pin::as_mut(&mut fut).poll(&mut cx),
+            Poll::Ready(())
+        ));
     }
 }
