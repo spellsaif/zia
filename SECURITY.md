@@ -11,8 +11,6 @@ Please **do not** open a public GitHub issue for security vulnerabilities.
 Use GitHub's private vulnerability reporting flow at:
 `https://github.com/spellsaif/zia/security/advisories/new`
 
-*(Maintainer note: ensure **Settings → Code security → Private vulnerability reporting** is enabled for this repository.)*
-
 When reporting, please include:
 - A minimal reproduction script or command (and exact commit/version).
 - Whether `--sandbox`, `--jit`, or `zia serve` was used.

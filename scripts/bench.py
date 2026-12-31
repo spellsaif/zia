@@ -45,7 +45,17 @@ def bench_rss_kb(script: Path) -> int:
             check=True,
         )
         return int(res.stderr.strip().splitlines()[-1])
-    # Fallback using resource.getrusage on waited child.
+    # Measure the individual child's peak RSS via wait4() on Unix so earlier children don't pollute it.
+    if hasattr(os, "wait4"):
+        proc = subprocess.Popen(
+            [str(BIN), "run", str(script)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        _, status, ru = os.wait4(proc.pid, 0)
+        if status != 0:
+            raise subprocess.CalledProcessError(status, proc.args)
+        return ru.ru_maxrss
     before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     subprocess.run([str(BIN), "run", str(script)], stdout=subprocess.DEVNULL, check=True)
     after = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss

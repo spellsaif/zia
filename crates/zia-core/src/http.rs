@@ -151,14 +151,22 @@ pub fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, St
 
     let mut headers = Vec::new();
     let mut length = None;
+    let mut is_chunked = false;
     let mut close = false;
     let mut persistent = version == "HTTP/1.1";
     for line in lines {
         let (key, value) = field(line)?;
         match key.as_str() {
             "content-length" => record_length(&mut length, &value)?,
-            // Until upload decoding is implemented, reject and close the connection.
-            "transfer-encoding" => return Err("unsupported request transfer coding".into()),
+            "transfer-encoding" => {
+                if is_chunked || !value.eq_ignore_ascii_case("chunked") {
+                    return Err("unsupported request transfer coding".into());
+                }
+                if version != "HTTP/1.1" {
+                    return Err("transfer-encoding requires HTTP/1.1".into());
+                }
+                is_chunked = true;
+            }
             "connection" => {
                 for option in value.split(',').map(str::trim) {
                     close |= option.eq_ignore_ascii_case("close");
@@ -169,26 +177,41 @@ pub fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, St
         }
         headers.push((key, value));
     }
+    if is_chunked && length.is_some() {
+        return Err("conflicting Content-Length and Transfer-Encoding".into());
+    }
     let keep_alive = persistent && !close;
-    let content_length = length.unwrap_or_default();
-    if content_length > MAX_BODY_BYTES {
-        return Err("request body exceeds maximum allowed size".into());
-    }
-
     let body_start = header_end + 4;
-    let total = body_start
-        .checked_add(content_length)
-        .ok_or_else(|| "content-length overflow".to_string())?;
-    if buf.len() < total {
-        return Ok(None);
-    }
+    let (body, total) = if is_chunked {
+        let mut decoder = ChunkDecoder::default();
+        let Some((decoded, consumed)) = decoder.poll_with_consumed(&buf[body_start..], false)?
+        else {
+            return Ok(None);
+        };
+        let total = body_start
+            .checked_add(consumed)
+            .ok_or_else(|| "chunked request length overflow".to_string())?;
+        (decoded, total)
+    } else {
+        let content_length = length.unwrap_or_default();
+        if content_length > MAX_BODY_BYTES {
+            return Err("request body exceeds maximum allowed size".into());
+        }
+        let total = body_start
+            .checked_add(content_length)
+            .ok_or_else(|| "content-length overflow".to_string())?;
+        if buf.len() < total {
+            return Ok(None);
+        }
+        (buf[body_start..total].to_vec(), total)
+    };
 
     Ok(Some((
         HttpRequest {
             method: method.to_string(),
             target: target.to_string(),
             headers,
-            body: buf[body_start..total].to_vec(),
+            body,
             keep_alive,
         },
         total,
@@ -516,11 +539,28 @@ pub(crate) struct ChunkDecoder {
     out: Vec<u8>,
 }
 
+/// Maximum raw wire bytes accepted while decoding a single chunked message.
+const MAX_CHUNKED_RAW_BYTES: usize = MAX_BODY_BYTES * 2 + MAX_HEADER_BYTES;
+
 impl ChunkDecoder {
     /// Incrementally decodes chunked transfer coding from `raw`, returning `Ok(Some(body))`
     /// once the terminating `0` chunk and trailer section complete.
     pub(crate) fn poll(&mut self, raw: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.poll_with_consumed(raw, eof)?.map(|(body, _)| body))
+    }
+
+    /// Incrementally decodes chunked transfer coding from `raw`, returning
+    /// `Ok(Some((body, bytes_consumed)))` once the terminating `0` chunk and trailer
+    /// section complete.
+    pub(crate) fn poll_with_consumed(
+        &mut self,
+        raw: &[u8],
+        eof: bool,
+    ) -> Result<Option<(Vec<u8>, usize)>, String> {
         loop {
+            if self.pos > MAX_CHUNKED_RAW_BYTES {
+                return Err("chunked body exceeds maximum allowed size".to_string());
+            }
             let rest = &raw[self.pos..];
             let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
                 if rest.len() > MAX_HEADER_BYTES {
@@ -542,9 +582,14 @@ impl ChunkDecoder {
                 .map_err(|_| format!("malformed chunked response: invalid chunk size '{hex}'"))?;
 
             let data_start = self.pos + crlf + 2;
+            if data_start > MAX_CHUNKED_RAW_BYTES {
+                return Err("chunked body exceeds maximum allowed size".to_string());
+            }
             if chunk_len == 0 {
                 let trailers = &raw[data_start..];
-                if !trailers.starts_with(b"\r\n") {
+                let consumed = if trailers.starts_with(b"\r\n") {
+                    data_start + 2
+                } else {
                     let Some(end) = find_header_end(trailers) else {
                         if trailers.len() > MAX_HEADER_BYTES {
                             return Err("trailer section too large".into());
@@ -563,11 +608,12 @@ impl ChunkDecoder {
                     for line in lines.split("\r\n") {
                         field(line)?;
                     }
-                }
-                return Ok(Some(std::mem::take(&mut self.out)));
+                    data_start + end + 4
+                };
+                return Ok(Some((std::mem::take(&mut self.out), consumed)));
             }
             if self.out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
-                return Err("chunked response body exceeds maximum allowed size".to_string());
+                return Err("chunked body exceeds maximum allowed size".to_string());
             }
             let end = data_start
                 .checked_add(chunk_len)
@@ -575,6 +621,9 @@ impl ChunkDecoder {
             let after_chunk = end
                 .checked_add(2)
                 .ok_or_else(|| "chunked response length overflow".to_string())?;
+            if after_chunk > MAX_CHUNKED_RAW_BYTES {
+                return Err("chunked body exceeds maximum allowed size".to_string());
+            }
             if raw.len() < after_chunk {
                 return if eof {
                     Err("malformed chunked response: truncated chunk data".to_string())
@@ -716,5 +765,49 @@ mod message_contracts {
                 .unwrap(),
             Some(b"foobar".to_vec())
         );
+    }
+
+    #[test]
+    fn chunked_requests_support_trailers_pipelining_and_reject_smuggling() {
+        let req_and_next = b"POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nx-end: ok\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n";
+        let (req, used) = parse_http_request(req_and_next).unwrap().unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.body, b"hello world");
+        let (next, next_used) = parse_http_request(&req_and_next[used..]).unwrap().unwrap();
+        assert_eq!(next.method, "GET");
+        assert_eq!(next.target, "/next");
+        assert_eq!(used + next_used, req_and_next.len());
+
+        // Incomplete chunked request waits for more bytes.
+        assert_eq!(
+            parse_http_request(b"POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi")
+                .unwrap(),
+            None
+        );
+        // Reject conflicting Content-Length + Transfer-Encoding.
+        assert!(parse_http_request(
+            b"POST /up HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .is_err());
+        // Reject duplicate Transfer-Encoding, non-chunked coding, and HTTP/1.0 chunked.
+        assert!(parse_http_request(
+            b"POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .is_err());
+        assert!(parse_http_request(
+            b"POST /up HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n"
+        )
+        .is_err());
+        assert!(parse_http_request(
+            b"POST /up HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .is_err());
+        // Reject chunk exceeding MAX_BODY_BYTES.
+        let oversized = format!(
+            "POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        let err = parse_http_request(oversized.as_bytes()).unwrap_err();
+        assert!(err.contains("body exceeds maximum allowed size"), "{err}");
     }
 }

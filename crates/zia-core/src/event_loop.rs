@@ -819,7 +819,20 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin + crate::ws::IntoWsH
                 }
             }
             Err(err_msg) => {
-                serialize_http_response_into(&mut wire, &HttpResponse::bad_request(err_msg), false);
+                let resp = if err_msg.contains("body exceeds maximum allowed size") {
+                    HttpResponse {
+                        status: 413,
+                        status_text: "Payload Too Large".to_string(),
+                        headers: vec![(
+                            "content-type".to_string(),
+                            "text/plain; charset=utf-8".to_string(),
+                        )],
+                        body: err_msg.into_bytes(),
+                    }
+                } else {
+                    HttpResponse::bad_request(err_msg)
+                };
+                serialize_http_response_into(&mut wire, &resp, false);
                 let _ = stream.write_all(wire).await;
                 if needs_flush {
                     let _ = stream.flush().await;

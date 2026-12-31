@@ -34,7 +34,6 @@ Installed in an isolated temp project and executed with `target/release/zia run`
 
 ## Known Gaps / Post-`v0.1.0`
 
-- Incoming HTTP/1.1 `Transfer-Encoding: chunked` request uploads are currently rejected (`400 Bad Request`) until upload decoding is implemented.
 - Browser DOM event propagation and global error-event reporting are not implemented.
 - `wss://` / TLS WebSocket upgrades (currently plaintext TCP only)
 - Streaming outbound `fetch()` response bodies (currently buffered)
