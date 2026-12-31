@@ -37,6 +37,6 @@ Installed in an isolated temp project and executed with `target/release/zia run`
 - `Event` / `EventTarget` / `CustomEvent`
 - `wss://` / TLS WebSocket upgrades (currently plaintext TCP only)
 - Streaming outbound `fetch()` response bodies (currently buffered)
-- `TextDecoder` `{ stream: true }` multi-byte UTF-8 state across split chunk boundaries
+- `TextDecoder` supports UTF-8 labels only; legacy encodings and UTF-16 decoding are not implemented.
 - `crypto.subtle` symmetric ciphers (`AES-GCM`) and `RSA`
 - `new Worker` (blocked on upstream `lumen` lacking an execution interrupt/cancel hook)
