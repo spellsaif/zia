@@ -46,7 +46,21 @@ Measured on a 4-vCPU, 15 GiB Linux VM against release builds with `lumen v0.2.0`
 
 ## Install
 
-Download a prebuilt archive (with `.sha256` checksums) from the [v0.1.0 release](https://github.com/spellsaif/zia/releases/tag/v0.1.0):
+**Linux / macOS** (Linux glibc x64/ARM64 and Apple Silicon):
+
+```sh
+curl -fsSL https://spellsaif.github.io/zia/install.sh | sh
+```
+
+**Windows x64** (PowerShell):
+
+```powershell
+irm https://spellsaif.github.io/zia/install.ps1 | iex
+```
+
+Both installers download the latest published release and verify the archive's SHA-256 checksum. No administrator privileges needed. Review the [shell installer](website/dist/install.sh) or [PowerShell installer](website/dist/install.ps1) before executing it. See the [installation guide](https://spellsaif.github.io/zia/docs/#installation) for version pinning, custom install directories, and PATH configuration.
+
+Alternatively, download a prebuilt archive (with `.sha256` checksums) from the [v0.1.0 release](https://github.com/spellsaif/zia/releases/tag/v0.1.0):
 
 | Platform | Archive |
 | :--- | :--- |

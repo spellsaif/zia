@@ -1,0 +1,48 @@
+name: Installers
+
+on:
+  push:
+    paths:
+      - "website/dist/install.sh"
+      - "website/dist/install.ps1"
+      - ".github/workflows/installers.yml"
+  pull_request:
+    paths:
+      - "website/dist/install.sh"
+      - "website/dist/install.ps1"
+      - ".github/workflows/installers.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Smoke-test installer and reinstall
+        shell: bash
+        env:
+          ZIA_INSTALL_DIR: ${{ runner.temp }}/zia installer test
+        run: |
+          sh -n website/dist/install.sh
+          sh website/dist/install.sh v0.1.0
+          sh website/dist/install.sh v0.1.0
+          "$ZIA_INSTALL_DIR/zia" --version
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Smoke-test installer and reinstall
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'zia installer test'
+          & ./website/dist/install.ps1 -Version v0.1.0 -InstallDir $dir -NoPathUpdate
+          & ./website/dist/install.ps1 -Version v0.1.0 -InstallDir $dir -NoPathUpdate
+          & (Join-Path $dir 'zia.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "Zia version check failed" }
