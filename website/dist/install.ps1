@@ -56,7 +56,10 @@ try {
     $stage = Join-Path $InstallDir ('.zia-install-' + [Guid]::NewGuid().ToString('N') + '.exe')
     Copy-Item -LiteralPath $binary -Destination $stage
     if (Test-Path -LiteralPath $destination) {
-        [System.IO.File]::Replace($stage, $destination, $null)
+        # PowerShell may bind $null to an empty string for the .NET backup path.
+        $backup = Join-Path $InstallDir ('.zia-backup-' + [Guid]::NewGuid().ToString('N') + '.exe')
+        [System.IO.File]::Replace($stage, $destination, $backup)
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
     } else {
         [System.IO.File]::Move($stage, $destination)
     }
